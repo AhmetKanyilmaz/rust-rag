@@ -1,0 +1,24 @@
+[package]
+name = "rust-rag-application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-stream = "0.3"
+futures-util = "0.3"
+rust-rag-ingestion = { path = "../ingestion" }
+rust-rag-providers = { path = "../providers" }
+rust-rag-retrieval = { path = "../retrieval" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

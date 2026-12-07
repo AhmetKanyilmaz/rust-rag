@@ -5,6 +5,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+rust-rag-application = { path = "../application" }
+rust-rag-ingestion = { path = "../ingestion" }
+rust-rag-providers = { path = "../providers" }
+rust-rag-retrieval = { path = "../retrieval" }
+futures-util = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
 [[bin]]
 name = "rust-rag"
 path = "src/main.rs"

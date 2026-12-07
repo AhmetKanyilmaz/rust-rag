@@ -1,0 +1,4 @@
+İstanbul'da Türkçe ve English metin birlikte saklanır.
+Üst üste gelen boşluklar normalize edilir; dil karakterleri korunur.
+
+İkinci paragraf ayrı kalır. Ölçüm, çözümleme ve kullanıcı verileri yereldir.

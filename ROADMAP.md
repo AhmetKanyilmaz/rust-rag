@@ -1,7 +1,7 @@
 # Roadmap
 
 This roadmap is directional. Each phase should be scoped and validated before
-implementation; no large model downloads are part of the current phase.
+implementation; model files are never downloaded automatically.
 
 ## Phase 1 — Workspace and project foundation
 
@@ -11,43 +11,70 @@ implementation; no large model downloads are part of the current phase.
 - [x] Document project requirements, architecture, and development standards.
 - [x] Configure formatting, linting, and a basic CLI smoke test.
 
-## Phase 2 — Core contracts and local configuration
+## Phase 2 — Document ingestion and chunking
 
-- Define document, chunk, citation, embedding, retrieval, and provider contracts.
-- Establish local configuration and safe user-managed API-key handling.
-- Add focused tests for validation, serialization boundaries, and error behavior.
+- [x] Ingest PDF, DOCX, TXT, and Markdown files fully offline.
+- [x] Preserve content hashes, content-addressed document IDs, chunk IDs,
+  filenames, byte offsets, and available page/section metadata.
+- [x] Normalize Unicode text while preserving paragraph and heading boundaries.
+- [x] Add configurable token-aware chunking with boundary preference and overlap.
+- [x] Enforce input and DOCX expansion limits; report malformed, unsupported,
+  empty, encrypted, and OCR-required documents.
+- [x] Add a CLI `ingest` command, fixtures, and focused unit/integration tests.
 
-## Phase 3 — Document ingestion
+## Phase 3 — Local retrieval and embeddings
 
-- Support TXT, Markdown, PDF, and DOCX with source filename and page information
-  where available.
-- Validate extraction behavior on Turkish and English documents.
-- Preserve useful excerpts and report malformed or unsupported inputs clearly.
+- [x] Add an embedding-provider contract and local FastEmbed CPU backend.
+- [x] Evaluate multilingual E5 Small and BGE-M3; select E5 Small as the
+  lightweight default and expose quantized BGE-M3 as an alternative.
+- [x] Add explicit, revision-pinned model downloads and configurable model/data
+  directories; normal index/search commands only load local files.
+- [x] Persist source-aware chunks and embeddings in SQLite; use FTS5 BM25 for
+  lexical search and reciprocal-rank fusion for hybrid results.
+- [x] Add CLI model, index, search, document-list, delete, and reindex commands.
+- [x] Cover Turkish/English search paths, metadata, persistence, duplicate
+  detection, vector dimensions, ranking, deletion, and offline model checks
+  using a deterministic mock provider.
+- [x] Add an opt-in model-dependent Turkish/English E5 retrieval smoke test;
+  it remains ignored unless the model has been explicitly downloaded.
+- [ ] Measure Turkish/English retrieval quality, CPU throughput, and peak memory
+  with model-dependent datasets on target hardware.
 
-## Phase 4 — Local retrieval and embeddings
+## Phase 4 — Generation providers and grounded answers
 
-- Evaluate and select a multilingual embedding model and supported inference
-  backend; measure model size, quality, CPU/GPU behavior, and memory use.
-- Implement chunking and a local vector index; evaluate SQLite and LanceDB for
-  their respective metadata and vector-storage roles.
-- Test that indexing and search work without network access after setup.
+- [x] Add an async `LlmProvider` contract with availability checks, streaming,
+  cancellation, generation limits, and safe timeout/connection errors.
+- [x] Integrate local Ollama model detection and generation without automatic
+  model pulls.
+- [x] Add optional OpenAI, Gemini, Anthropic, and OpenAI-compatible streaming
+  providers with environment-only user credentials.
+- [x] Make remote content transfer explicit, prevent silent provider fallback,
+  and keep the Ollama path local when configured with a loopback endpoint.
+- [x] Compose retrieval and generation with a configurable token budget,
+  untrusted-evidence prompting, stable source IDs, and citation validation.
+- [x] Add streamed `ask` and interactive `chat` CLI commands, provider
+  inventory/availability commands, and JSON citation output.
+- [x] Test the RAG pipeline, citation validation, insufficient evidence,
+  cancellation, API error redaction, streaming, prompt-injection handling, and
+  Turkish/English examples using mocks and local loopback HTTP fixtures.
+- [x] Run a live CPU-only Ollama smoke test with Qwen3 1.7B; validate Turkish,
+  English, PDF page citations, prompt-injection resistance, and insufficient
+  evidence without external network access after setup.
+- [ ] Validate optional external provider APIs without making services or
+  credentials mandatory.
 
-## Phase 5 — Generation providers
+## Phase 5 — End-to-end validation and performance
 
-- Add an optional local Ollama provider and independently optional external LLM
-  providers.
-- Make network use explicit, protect secrets, and keep local operation available
-  without external credentials.
-- Add retrieval-grounded answers with filename, page number when available, and
-  relevant text excerpts.
-
-## Phase 6 — CLI and desktop integration
-
-- Develop a usable CLI for ingestion, indexing, and cited queries.
-- Design a Tauri-compatible application boundary before adding the future
-  React/TypeScript desktop interface.
-- Verify Windows, Linux, and macOS builds and performance against the 16 GB RAM /
-  4 GB VRAM target.
+- [x] Measure local indexing, hybrid search, generation throughput, process RAM,
+  and temporary model/runtime storage on the available CPU-only Codespaces host.
+- [x] Exercise live Turkish/English answers, filename/page citations, insufficient
+  evidence, prompt-injection handling, persistence, and document deletion.
+- [x] Verify the local RAG pipeline in a network namespace with no external
+  route; keep model downloads explicit and outside the offline run.
+- [x] Document measured results, commands, and limitations in `BENCHMARKS.md`
+  and `TESTING.md`; link them from the README.
+- [ ] Validate performance on the 16 GB RAM / 4 GB VRAM target and test Windows,
+  Linux, and macOS builds.
 
 ## Ongoing acceptance criteria
 

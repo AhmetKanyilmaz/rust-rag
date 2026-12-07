@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+fastembed = { version = "=6.1.0", default-features = false, features = ["ort-download-binaries-rustls-tls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
+rusqlite = { version = "0.32.1", features = ["bundled-full"] }
+rust-rag-ingestion = { path = "../ingestion" }
+
 [lints]
 workspace = true

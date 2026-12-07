@@ -2,18 +2,22 @@
 
 ## Status
 
-This document describes the Phase 1 workspace boundaries and provisional
-technology choices. The crates are scaffolding only; runtime behavior,
-document models, storage, and provider integrations have not been implemented.
+Phase 2 adds local document extraction, normalization, content hashing, and
+source-aware chunking. Phase 3 adds local embeddings, persistent indexing, and
+hybrid search. Phase 4 adds async LLM providers and retrieval-grounded,
+streaming answers with validated citations. Phase 5 smoke-tested local
+end-to-end operation and documented measured limits in `BENCHMARKS.md`. The
+desktop interface remains future work.
 
 ## Workspace boundaries
 
 ```text
 rust-rag-core
-rust-rag-ingestion
-rust-rag-retrieval
+rust-rag-cli ──> rust-rag-ingestion
+             └─> rust-rag-retrieval ──> rust-rag-ingestion
+             └─> rust-rag-application ──> rust-rag-providers
+                                        └─> rust-rag-retrieval
 rust-rag-providers
-rust-rag-cli
 ```
 
 - **Core** will own shared domain types and contracts, without depending on
@@ -21,41 +25,185 @@ rust-rag-cli
 - **Ingestion** will handle supported document formats and retain source
   information needed for citations.
 - **Retrieval** will own chunking, embedding/index integration, and search.
-- **Providers** will isolate local Ollama and optional external LLM APIs.
+- **Providers** isolate local Ollama and optional external LLM APIs.
+- **Application** composes retrieval and generation, budgets evidence context,
+  streams answers, and validates source identifiers before returning citations.
 - **CLI** is the initial composition root; a future desktop client should reuse
   application capabilities without making the core depend on a UI.
 
-The scaffold intentionally declares no crate-to-crate dependencies until the
-shared contracts exist. As implementation begins, keep dependencies flowing
-toward core. Avoid circular dependencies and keep provider-specific and
-storage-specific details out of shared contracts.
+The retrieval crate depends on ingestion's document/chunk types; the CLI is the
+composition root for both. Ingestion owns its extraction and chunk metadata
+until shared domain contracts are introduced. Keep dependencies flowing toward
+core as those contracts are added; avoid circular dependencies and keep
+provider-specific and storage-specific details out of shared contracts.
 
-## Technology evaluation
+The application crate owns the RAG workflow, while the providers crate remains
+independent of retrieval. It passes a system instruction separately from the
+user/evidence payload and exposes no tool-execution interface.
 
-No third-party Rust dependencies are selected or added in Phase 1. This keeps
-the initial workspace small, avoids premature native/platform constraints, and
-means the initial build requires no registry packages.
+## Ingestion pipeline
 
-| Area | Candidate | Phase 1 position and evaluation criteria |
+- Supported filename extensions are `.pdf`, `.docx`, `.txt`, `.md`, and
+  `.markdown`; text inputs must be valid UTF-8.
+- TXT and Markdown whitespace is normalized while paragraph breaks remain
+  distinct. Markdown ATX/setext headings and DOCX heading styles are retained as
+  section metadata.
+- PDF pages are extracted independently. Page metadata is taken from the PDF
+  page tree; no page is inferred from printed text. A PDF with no extractable
+  text reports that OCR is required.
+- DOCX reads only `word/document.xml`. It limits archive entry count, total
+  declared decompressed size, and XML size, rejects DTDs, bounds XML nesting,
+  and never extracts archive paths to disk.
+- SHA-256 of the original bytes is the document ID and duplicate key. Chunk IDs
+  are stable within the same content and chunking order. Chunk offsets are
+  half-open UTF-8 byte ranges into the normalized document text.
+- The default tokenizer follows Unicode word boundaries. It is a model-agnostic
+  sizing estimate, not the subword tokenizer of a future LLM. A `Tokenizer`
+  trait allows callers to supply their model's tokenizer.
+- Default limits are 32 MiB input, 64 MiB total DOCX decompression, 16 MiB DOCX
+  XML, 2,048 DOCX entries, and 256 levels of XML nesting. Chunking defaults to
+  512 tokens with 64 tokens of overlap.
+
+## Dependency evaluation
+
+The selected parsers and utilities are local-only and do not require external
+services. Their relevant licenses and platform/MSRV information were checked
+before adding them. The workspace MSRV is Rust 1.88 because ONNX Runtime
+`ort` 2.0.0-rc.13 (used by FastEmbed 6.1.0) requires it; the installed
+toolchain used for validation is Rust 1.100.1.
+
+| Area | Selection | Compatibility, license, and rationale |
 | --- | --- | --- |
-| Async runtime / HTTP | Tokio / Reqwest | Defer until networked provider or async I/O boundaries are designed. Verify TLS options, cross-platform builds, offline behavior, and dependency footprint. |
-| HTTP server | Axum | Not needed for the initial CLI. Reassess if a local service boundary is required by the desktop UI. |
-| Serialization | Serde | Reassess with the first persisted or provider-facing data format; avoid serializing unstable internal types by default. |
-| Local metadata | SQLite | Candidate for local configuration and metadata. Evaluate migration support, concurrent access, and cross-platform packaging. |
-| Vector index | LanceDB | Candidate, not a commitment. Compare embedded/offline operation, platform and native-library support, memory/disk use, and compatibility with the chosen embedding pipeline. |
-| Embeddings | FastEmbed | Candidate for local multilingual embeddings. Verify Turkish and English model quality, model licenses and download sizes, supported execution backends, and 4 GB VRAM / CPU-only behavior before selection. |
-| Document parsing | Format-specific crates | Select only after checking PDF page extraction, DOCX support, licenses, and Windows/macOS/Linux build requirements. |
+| PDF | `pdf-extract` 0.12.1 (MIT) | Pure-Rust PDF text extraction with a per-page API; depends on `lopdf`. It declares no `rust-version`, so its minimum compiler is not independently guaranteed. PDF parsing is not sandboxed. |
+| DOCX ZIP | `zip` 2.x (MIT; lockfile resolves 2.6.1) | Rust ZIP reader. Default features are disabled; only DEFLATE support is enabled and uses a Rust backend, avoiding system zlib/native requirements. |
+| DOCX XML | `quick-xml` 0.38.x (MIT; Rust 1.56) | Streaming XML parser; its encoding feature handles declared XML encodings. DTDs are explicitly rejected. |
+| Unicode boundaries | `unicode-segmentation` 1.13.x (MIT OR Apache-2.0; Rust 1.85) | Unicode word-boundary iteration, including Turkish and combining marks, with valid UTF-8 offsets. |
+| File hash | `sha2` 0.10.x (MIT OR Apache-2.0) | Pure-Rust SHA-256 for stable document identity and duplicate detection. |
+| HTTP client | `reqwest` 0.13.5 (MIT OR Apache-2.0) | Blocking + async rustls clients. Blocking HTTP is used only by explicit embedding-model downloads; async HTTP is used only for the selected LLM provider. Embedding inference and local index/search do not use HTTP. |
+| HTTP server | Axum | Not needed for the current CLI. Reassess if a local service boundary is required by the desktop UI. |
+| Serialization | Serde 1.x + `serde_json` 1.x | Used for explicit provider request/response payloads, untrusted evidence encoding, and JSON CLI answers; internal storage types are not serialized into the database. |
+| Local metadata, vectors, and lexical index | `rusqlite` 0.32.1 (MIT) with bundled SQLite/FTS5 | One local database avoids a separate service and keeps metadata, float32 vectors, and BM25 text search together. Bundled SQLite and ONNX Runtime require native build support, but avoid runtime system-SQLite installation. |
+| Vector index | SQLite float32 BLOB scan | Reads vector rows incrementally and computes exact cosine similarity, so it avoids loading the full index into RAM. Search time is linear in indexed chunks; this is a deliberate small/medium corpus trade-off rather than an ANN solution. |
+| Embedding runtime | FastEmbed 6.1.0 (Apache-2.0) + ONNX Runtime 2.0.0-rc.13 | CPU execution is the default. FastEmbed's Hugging Face loader feature is disabled; the application supplies local model files to local-path APIs. The ONNX Runtime native binary is obtained during Cargo dependency builds, not by application startup. |
+| Recommended model | `intfloat/multilingual-e5-small` (MIT) | 118M parameters, 384 dimensions, 512-token context, and model-card support for 100 languages including Turkish and English. Query inputs use `query: `; indexed passages use `passage: `. Chosen for its smaller footprint, not a benchmark claim. |
+| Alternative model | `gpahal/bge-m3-onnx-int8` (MIT; quantized BAAI BGE-M3 export) | 1,024-dimensional dense output, CPU-oriented INT8 ONNX model, and a larger resource/disk footprint. The loader caps inputs at 512 tokens to bound CPU/memory use; although upstream BGE-M3 supports longer contexts, this integration does not use them. BGE-M3 receives no E5 prefix. |
 | Local LLM | Ollama HTTP API | Optional local provider; no Ollama installation or model is bundled. The application must explain that a local model is required for local generation. |
 | External LLMs | User-configured APIs | Optional providers only. Keys must be user-supplied, stored locally, never committed, and never logged. |
+| Async HTTP and streaming | `reqwest` 0.13.5, Tokio 1.x, `async-trait`, `async-stream`, `futures-util`, `tokio-util` | Rustls-backed async HTTP and cancellable streaming; transport failures are mapped to safe provider errors instead of displaying request URLs or response bodies. |
+| Async support and secret handling | Tokio 1.54 (MIT; Rust 1.85), `async-trait` 0.1 (MIT OR Apache-2.0; Rust 1.71), `async-stream` 0.3 (MIT; Rust 1.65), `futures-util` 0.3 (MIT OR Apache-2.0), `tokio-util` 0.7 (MIT; Rust 1.85), `secrecy` 0.10 (Apache-2.0 OR MIT; Rust 1.60) | Supports async provider traits, cancellation-aware response streams, and secret-wrapped API keys. All declared MSRVs fit the workspace Rust 1.88 baseline. |
+| RAG orchestration | `rust-rag-application` workspace crate | Combines retrieval with the provider trait, estimates token use with the existing Unicode word-boundary tokenizer, and returns validated structured citations. The estimate is not a model-native tokenizer. |
 
-Offline operation means runtime document processing, retrieval, and local
-generation must not require a cloud service. Initial setup, explicitly chosen
-external APIs, and user-initiated model downloads are separate network actions.
-Do not silently download models or send document content to external services.
+## Local indexing and retrieval
+
+- `EmbeddingProvider` separates query/passage embedding from storage/search.
+  FastEmbed's CPU provider implements E5 query/passage prefixes and BGE-M3's
+  unprefixed inputs; inference batching is configurable.
+- Model IDs resolve to fixed Hugging Face commit revisions. Downloaded assets
+  live under `<cache-dir>/<model-id>/`; missing assets produce an error that
+  names the explicit `models download` command. Within ingestion and retrieval,
+  the only network path is the user's explicit model-download command; indexing,
+  searching, listing, and deletion are local-only. LLM network access is
+  separately governed by the explicitly selected generation provider below.
+- Application data defaults to the platform user's data directory, with
+  `--data-dir` / `RUST_RAG_DATA_DIR` overrides. Models use `<data-dir>/models`
+  unless `--cache-dir` / `RUST_RAG_MODEL_CACHE_DIR` overrides it.
+- SQLite stores documents, chunks, source filename, section, original page
+  number, UTF-8 byte offsets, and normalized float32 vectors. FTS5 stores a
+  Unicode lexical index. Index writes are transactional; the content-addressed
+  document ID prevents duplicate indexing. `--reindex` replaces that
+  document's chunks. Deletion removes document, chunks, and FTS rows; deleting
+  the last document clears the model/dimension signature.
+- The database records both model identity (including its pinned revision) and
+  vector dimension. A different model or dimension is rejected rather than
+  mixing vectors; delete the existing indexed documents before switching models.
+- Search uses exact cosine ranking and SQLite FTS5 BM25 ranking, then reciprocal
+  rank fusion (default constant 60). It retains up to four times `top_k`
+  candidates from each ranker. Filename, document-ID, and page-number filters
+  are applied to both rankers. Result excerpts retain original source IDs and
+  page/section metadata.
+- Embeddings are stored as four bytes per dimension (1,536 raw vector bytes per
+  E5 chunk; 4,096 per BGE-M3 chunk), before SQLite/index overhead. Indexing
+  streams inference in small batches and semantic search reads stored vectors
+  row by row. No ANN or model-dependent performance tuning is implemented.
+
+## LLM integration and grounded answers
+
+- `LlmProvider` is an async trait with a streaming generation interface and
+  model-availability check. Ollama uses `/api/tags` for local model detection
+  and `/api/generate` for NDJSON streaming; rust-rag never invokes Ollama's
+  model-pull endpoint. The CLI default is `qwen2.5:3b`, but users install and
+  select their own local model. The provider requests final-answer mode from
+  Ollama models that support a separate thinking field, rather than forwarding
+  reasoning traces as answer text.
+- OpenAI, Gemini, Anthropic, and OpenAI-compatible endpoints use their
+  streaming APIs. Credentials are environment-only (`OPENAI_API_KEY`,
+  `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, and optionally
+  `OPENAI_COMPATIBLE_API_KEY`). There is no implicit provider fallback. An
+  explicitly chosen non-loopback provider receives the question and retrieved
+  excerpts; the CLI prints a disclosure before generation.
+- Provider connection and timeout failures have distinct safe errors. HTTP
+  failures expose only the provider and status code, never response bodies or
+  request URLs (the Gemini API key is carried in its required URL query
+  parameter). Cancellation tokens interrupt in-flight requests and stream
+  reads; the CLI maps Ctrl-C to cancellation.
+- `rust-rag-application` retrieves source chunks, assigns deterministic
+  per-answer IDs (`S1`, `S2`, ... in retrieval order), and serializes evidence
+  as data in the user message. A separate system message marks evidence and
+  chat history as untrusted and provides no tools. The provider cannot use
+  evidence to change provider configuration or invoke local tools.
+- Context is capped by both the configured budget and the configured provider
+  context window, reserving tokens for the system instructions, question, and
+  requested output limit. The current estimator counts Unicode word-boundary
+  segments; it is approximate and may differ from the selected model tokenizer.
+- Only exact source IDs present in the retrieved context are retained from
+  generated citation markers. Unknown `[S<number>]` markers are removed.
+  Returned citation filenames, page numbers, document/chunk IDs, and excerpts
+  are copied from retrieval metadata rather than model output. Empty retrieval
+  and an evidence set that cannot fit return an explicit insufficient-evidence
+  answer without invoking the LLM.
+- `ask` emits streamed text and citation details; `--json` emits a serialized
+  `RagAnswer` with answer text, validated citations, and an
+  `insufficient_evidence` flag. `chat` maintains a bounded short conversation
+  history but reruns retrieval for every turn.
+
+## Known limitations
+
+- OCR is not implemented. A textless PDF is reported as requiring OCR, which
+  can also include a genuinely blank PDF.
+- Encrypted PDFs are rejected; PDF reading order follows the parser's text
+  extraction order and may not match complex multi-column layouts.
+- DOCX extraction covers the main document body, not headers, footers, comments,
+  or text boxes. Page numbers are not available for DOCX.
+- PDF dependencies do not declare a complete resource/sandbox limit for
+  decompressed streams. Input-size limits and parser error handling reduce risk,
+  but hostile PDFs should only be processed in a suitably isolated environment.
+- The built-in tokenizer counts Unicode word-boundary segments, not model-native
+  subword tokens. Supply a tokenizer matching the eventual model for exact
+  token budgets.
+- The default Turkish/English functional tests use deterministic mock
+  providers. A Phase 5 live smoke test used local E5 and Qwen3 1.7B with a
+  small synthetic corpus; timings, observed memory, and exact checks are in
+  `BENCHMARKS.md`. This does not establish broad language quality or target
+  hardware performance; multilingual support in a model card is not an
+  application-quality guarantee.
+- Semantic search scans all embeddings from disk for each query. This limits
+  latency as the corpus grows, though it does not retain the full vector corpus
+  in application memory.
+- Model downloads use HTTPS and pinned upstream revisions but do not yet verify
+  asset checksums or provide resume/progress reporting. A failed transfer can
+  be retried by running the explicit download command again.
+- Live external APIs were not tested. Ollama was smoke-tested locally, but
+  provider API schemas and model identifiers can change; `providers check`
+  verifies endpoint model availability, but does not guarantee generation
+  quota, model quality, or continued upstream compatibility.
+- Environment variables avoid persisting API credentials, but are not a
+  substitute for an operating-system secret manager on shared or compromised
+  machines. The example environment file contains no credentials and is not
+  automatically loaded.
 
 ## Engineering constraints
 
-- Rust 2024 edition, Rust 1.85 minimum, stable toolchain.
+- Rust 2024 edition, Rust 1.88 minimum, stable toolchain.
 - `unsafe` is forbidden workspace-wide.
 - Keep the default installation free of paid/cloud requirements and telemetry.
 - Validate dependencies for license, maintenance, platform support, and resource
