@@ -44,6 +44,14 @@ pub struct IndexedDocument {
     pub chunk_count: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DocumentChunkPreview {
+    pub chunk_id: String,
+    pub page_number: Option<u32>,
+    pub section_title: Option<String>,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SearchFilter {
     pub filename: Option<String>,
@@ -336,6 +344,118 @@ impl Store {
                 file_type: row.get(2)?,
                 file_hash: row.get(3)?,
                 chunk_count: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn embedding_model_id(&self) -> Result<Option<String>, RetrievalError> {
+        self.connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                [MODEL_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn reindex_embeddings(
+        &mut self,
+        provider: &mut dyn EmbeddingProvider,
+        batch_size: usize,
+    ) -> Result<usize, RetrievalError> {
+        if batch_size == 0 || provider.dimensions() == 0 {
+            return Err(RetrievalError::InvalidInput(
+                "embedding batch size and dimension must be greater than zero",
+            ));
+        }
+
+        let transaction = self.connection.transaction()?;
+        let mut last_rowid = 0_i64;
+        let mut processed = 0_usize;
+        loop {
+            let batch = {
+                let mut statement = transaction.prepare(
+                    "SELECT rowid, chunk_id, content FROM chunks
+                     WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+                )?;
+                let rows = statement.query_map(params![last_rowid, batch_size as i64], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if batch.is_empty() {
+                break;
+            }
+
+            let texts: Vec<&str> = batch.iter().map(|(_, _, text)| text.as_str()).collect();
+            let embeddings = provider.embed(&texts, InputKind::Passage)?;
+            if embeddings.len() != batch.len() {
+                return Err(RetrievalError::InvalidEmbeddingCount {
+                    expected: batch.len(),
+                    actual: embeddings.len(),
+                });
+            }
+            {
+                let mut statement =
+                    transaction.prepare("UPDATE chunks SET embedding = ?1 WHERE chunk_id = ?2")?;
+                for ((_, chunk_id, _), embedding) in batch.iter().zip(embeddings) {
+                    let normalized = normalize_embedding(embedding, provider.dimensions())?;
+                    statement.execute(params![encode_embedding(&normalized), chunk_id])?;
+                }
+            }
+            last_rowid = batch.last().map_or(last_rowid, |(rowid, _, _)| *rowid);
+            processed = processed.saturating_add(batch.len());
+        }
+        if processed == 0 {
+            return Err(RetrievalError::InvalidInput(
+                "cannot reindex embeddings because the local index is empty",
+            ));
+        }
+        write_embedding_signature(&transaction, provider.model_id(), provider.dimensions())?;
+        transaction.commit()?;
+        Ok(processed)
+    }
+
+    pub fn preview_document(
+        &self,
+        document_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DocumentChunkPreview>, RetrievalError> {
+        if !document_id.starts_with("sha256:")
+            || document_id.len() != 71
+            || !document_id[7..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(RetrievalError::InvalidInput(
+                "document ID must be a SHA-256 identifier",
+            ));
+        }
+        if !(1..=64).contains(&limit) {
+            return Err(RetrievalError::InvalidInput(
+                "document preview limit must be between 1 and 64",
+            ));
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT chunk_id, page_number, section_title, content
+             FROM chunks
+             WHERE document_id = ?1
+             ORDER BY COALESCE(page_number, 0), start_offset, chunk_id
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![document_id, limit as i64], |row| {
+            let text: String = row.get(3)?;
+            Ok(DocumentChunkPreview {
+                chunk_id: row.get(0)?,
+                page_number: row.get::<_, Option<i64>>(1)?.map(|value| value as u32),
+                section_title: row.get(2)?,
+                text: text.chars().take(4_000).collect(),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

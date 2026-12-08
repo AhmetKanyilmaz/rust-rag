@@ -17,8 +17,99 @@ git diff --check
 ```
 
 `cargo fmt --all` can be used instead of the format check to apply formatting.
-The Phase 5 workspace run passed all 57 active tests; the separate E5
-model-dependent test remained ignored by default.
+The current Linux validation passed all 72 Rust workspace tests, with the
+separate E5 model-dependent test still ignored by default. Workspace checking,
+Clippy, frontend lint/typecheck/tests (9 tests), the production frontend build,
+and native Tauri Debian packaging also passed. Full workspace commands that
+compile the Tauri crate need the Linux system packages below; before installing
+them, use:
+
+```sh
+cargo check --workspace --exclude rust-rag-desktop --all-targets
+cargo clippy --workspace --exclude rust-rag-desktop --all-targets -- -D warnings
+cargo test --workspace --exclude rust-rag-desktop
+cargo build --workspace --exclude rust-rag-desktop --release
+```
+
+## Desktop application
+
+Install Node.js and npm, then run the frontend checks from the repository root:
+
+```sh
+npm --prefix apps/desktop ci
+npm --prefix apps/desktop run typecheck
+npm --prefix apps/desktop run lint
+npm --prefix apps/desktop test
+npm --prefix apps/desktop run build
+```
+
+To preview the interface in a browser/Codespaces without a native webview:
+
+```sh
+cd apps/desktop
+npm ci
+npm run dev:preview
+```
+
+Vite listens on `0.0.0.0:1420` for preview. `.devcontainer/devcontainer.json`
+marks the forwarded port private. The preview banner is intentional; its typed
+bridge refuses inference, indexing, provider checks, and secret storage, rather
+than silently returning mock results.
+
+To run the real desktop backend, use `npm run tauri dev` in `apps/desktop`.
+To produce a native Linux Debian package from the repository root, run:
+
+```sh
+npm --prefix apps/desktop run tauri -- build --bundles deb
+```
+
+Linux native builds require GTK 3 and WebKit2GTK development headers. On
+Debian/Ubuntu, install:
+
+```sh
+sudo apt install build-essential curl file libayatana-appindicator3-dev \
+  libgtk-3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev \
+  patchelf wget
+```
+
+The Tauri Rust dependency chain requires both GTK 3 (`gdk-3.0`) and WebKit2GTK
+(`webkit2gtk-4.1`). The current Codespaces environment initially lacked those
+development packages; after installing them, desktop compilation, workspace
+checks, Clippy, and tests passed. Windows and macOS native builds remain
+unverified from this Linux host. This Codespaces session has no X11 or Wayland
+display, so the bundled GUI was built and inspected but not launched
+interactively. The verified Debian package is
+`target/release/bundle/deb/rust-rag_0.1.0_amd64.deb`; keep the npm Tauri API and
+plugin packages aligned with the corresponding Rust crate minor versions so
+the Tauri CLI version check passes.
+
+## Phase 7 model setup and management
+
+The deterministic suite verifies the bilingual setup flow, explicit download
+confirmation, loopback-only Ollama management, model-name validation, Ollama
+metadata parsing, resumable HTTP Range transfers against a local test server,
+SHA-256 manifest corruption detection, and re-embedding with a mock provider:
+
+```sh
+cargo test -p rust-rag-retrieval
+cargo test -p rust-rag-desktop --lib
+npm --prefix apps/desktop test
+```
+
+No model weights are needed for these checks. The desktop wizard reads host
+memory/CPU/disk and local Ollama status; the model library renders model size,
+parameter count, and quantization from the local Ollama tags response. Qwen3
+1.7B, 4B, and 8B memory figures are approximate recommendations, not guaranteed
+runtime requirements.
+
+To try a real model download manually, finish setup, turn off offline mode in
+Settings, open Models, and confirm the download. Ollama pulls are sent only to
+a loopback Ollama service; Ollama itself contacts its model registry. Embedding
+downloads use pinned HTTPS model assets, show per-file progress, preserve
+partial files for Range resume where supported, and can be cancelled/retried.
+The SHA-256 manifest is calculated from the downloaded local files and detects
+subsequent changes; it is not a signed upstream checksum. Automated validation
+does not download real model weights or contact model registries.
 
 ## Local E5 smoke test
 

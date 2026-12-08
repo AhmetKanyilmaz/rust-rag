@@ -14,6 +14,7 @@ pub enum RetrievalError {
     InvalidEmbedding { expected: usize, actual: usize },
     InvalidEmbeddingCount { expected: usize, actual: usize },
     InvalidInput(&'static str),
+    Cancelled,
     NoEmbeddingModelConfigured,
 }
 
@@ -50,6 +51,7 @@ impl fmt::Display for RetrievalError {
                 "embedding provider returned {actual} vectors; expected {expected}"
             ),
             Self::InvalidInput(reason) => formatter.write_str(reason),
+            Self::Cancelled => formatter.write_str("model download was cancelled"),
             Self::NoEmbeddingModelConfigured => formatter.write_str(
                 "the local index has no embedding model configured; index a document before searching",
             ),

@@ -6,8 +6,10 @@ chunking. Phase 3 adds local embeddings, persistent indexing, and hybrid
 retrieval. Phase 4 adds Ollama and optional remote LLM providers with grounded,
 streaming answers and validated citations. Phase 5 has smoke-tested the full
 local RAG path on a CPU-only Codespaces container; see
-[BENCHMARKS.md](BENCHMARKS.md) for measured results and limitations. The
-desktop interface is not implemented.
+[BENCHMARKS.md](BENCHMARKS.md) for measured results and limitations. Phase 6
+adds a Tauri 2 desktop application and React/TypeScript interface; Phase 7
+adds first-run configuration and explicit model management. See
+the desktop setup section below for browser preview and native build commands.
 
 ## Project goals
 
@@ -151,6 +153,65 @@ tokenizer, so leave a safety margin for model-specific tokenization. Set
 Scanned/image-only PDFs report that OCR is required; OCR is not included.
 Encrypted PDFs are not supported. DOCX extraction is limited to the main
 document body.
+
+## Desktop application
+
+The desktop shell is in `apps/desktop` and reuses the existing Rust ingestion,
+retrieval, provider, and application crates. The browser preview is explicitly
+labeled and uses a typed bridge that does not fabricate inference or indexed
+documents. Chat inference and document indexing require the real Tauri backend.
+The forwarded Vite port is configured as private in Codespaces.
+
+Browser preview:
+
+```sh
+cd apps/desktop
+npm ci
+npm run dev:preview
+```
+
+Open the forwarded port 1420 in Codespaces. The preview supports the UI and
+local-only appearance/settings state; it does not run indexing, model
+inference, provider checks, or persistent document storage.
+
+For a native desktop development run:
+
+```sh
+cd apps/desktop
+npm ci
+npm run tauri dev
+```
+
+Build a Debian package with `npm run tauri -- build --bundles deb`. Linux builds
+require GTK 3 and WebKit2GTK development libraries; on Debian/Ubuntu, install
+the system packages listed in [TESTING.md](TESTING.md) first. After installing
+them, native Linux compilation and desktop IPC tests pass in the current
+Codespaces environment, and the Linux `.deb` release bundle builds. Windows and
+macOS native builds remain unverified.
+
+On Linux hosts without those packages, validate the non-desktop Rust workspace
+with `cargo check --workspace --exclude rust-rag-desktop --all-targets`,
+`cargo clippy --workspace --exclude rust-rag-desktop --all-targets -- -D warnings`,
+and `cargo test --workspace --exclude rust-rag-desktop`.
+
+The Tauri UI keeps API keys in the operating-system credential store and
+discloses remote provider use before network requests. There is no shell
+permission, telemetry, automatic model download, or remote fallback. The
+first-run wizard offers local Ollama or an explicitly selected external API.
+System RAM, free disk space, Ollama availability, and installed model metadata
+are read from the local machine/service.
+
+The desktop model library manages local Ollama generation models and the
+multilingual E5 Small / optional quantized BGE-M3 embedding models. Qwen3
+1.7B, 4B, and 8B tags are recommendations; estimated memory is approximate,
+and quantization/size shown for installed models comes from Ollama's actual
+local metadata. Each download requires the user to turn off offline mode and
+confirm the request. Embedding downloads report per-file progress, resume HTTP
+Range transfers where supported, can be cancelled/retried, and write a local
+SHA-256 integrity manifest. The manifest detects later file changes but is not
+a signed upstream checksum. Cache deletion protects the active/indexed model;
+changing an indexed embedding model requires confirmation and transactionally
+re-embeds the stored text chunks without deleting document citations.
 
 ## Development
 

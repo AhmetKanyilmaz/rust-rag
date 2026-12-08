@@ -10,6 +10,7 @@ fastembed = { version = "=6.1.0", default-features = false, features = ["ort-dow
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 rusqlite = { version = "0.32.1", features = ["bundled-full"] }
 rust-rag-ingestion = { path = "../ingestion" }
+sha2 = "0.10.9"
 
 [lints]
 workspace = true

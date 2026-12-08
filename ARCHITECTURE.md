@@ -6,8 +6,10 @@ Phase 2 adds local document extraction, normalization, content hashing, and
 source-aware chunking. Phase 3 adds local embeddings, persistent indexing, and
 hybrid search. Phase 4 adds async LLM providers and retrieval-grounded,
 streaming answers with validated citations. Phase 5 smoke-tested local
-end-to-end operation and documented measured limits in `BENCHMARKS.md`. The
-desktop interface remains future work.
+end-to-end operation and documented measured limits in `BENCHMARKS.md`.
+Phase 6 adds a Tauri 2 desktop composition root and a React/TypeScript frontend.
+Phase 7 adds a bilingual first-run wizard and explicit local model management;
+native Linux compilation requires system GTK and WebKit development libraries.
 
 ## Workspace boundaries
 
@@ -20,6 +22,17 @@ rust-rag-cli ──> rust-rag-ingestion
 rust-rag-providers
 ```
 
+```text
+apps/desktop (React UI)
+       │ typed Tauri IPC/events
+       ▼
+apps/desktop/src-tauri (composition root)
+       ├── rust-rag-ingestion
+       ├── rust-rag-retrieval ──> SQLite
+       ├── rust-rag-application
+       └── rust-rag-providers
+```
+
 - **Core** will own shared domain types and contracts, without depending on
   infrastructure-specific crates.
 - **Ingestion** will handle supported document formats and retain source
@@ -28,8 +41,8 @@ rust-rag-providers
 - **Providers** isolate local Ollama and optional external LLM APIs.
 - **Application** composes retrieval and generation, budgets evidence context,
   streams answers, and validates source identifiers before returning citations.
-- **CLI** is the initial composition root; a future desktop client should reuse
-  application capabilities without making the core depend on a UI.
+- **CLI and Tauri desktop** are composition roots; both reuse application
+  capabilities without making the core depend on a UI.
 
 The retrieval crate depends on ingestion's document/chunk types; the CLI is the
 composition root for both. Ingestion owns its extraction and chunk metadata
@@ -91,6 +104,7 @@ toolchain used for validation is Rust 1.100.1.
 | External LLMs | User-configured APIs | Optional providers only. Keys must be user-supplied, stored locally, never committed, and never logged. |
 | Async HTTP and streaming | `reqwest` 0.13.5, Tokio 1.x, `async-trait`, `async-stream`, `futures-util`, `tokio-util` | Rustls-backed async HTTP and cancellable streaming; transport failures are mapped to safe provider errors instead of displaying request URLs or response bodies. |
 | Async support and secret handling | Tokio 1.54 (MIT; Rust 1.85), `async-trait` 0.1 (MIT OR Apache-2.0; Rust 1.71), `async-stream` 0.3 (MIT; Rust 1.65), `futures-util` 0.3 (MIT OR Apache-2.0), `tokio-util` 0.7 (MIT; Rust 1.85), `secrecy` 0.10 (Apache-2.0 OR MIT; Rust 1.60) | Supports async provider traits, cancellation-aware response streams, and secret-wrapped API keys. All declared MSRVs fit the workspace Rust 1.88 baseline. |
+| Desktop hardware inventory | `sysinfo` 0.37.2 (MIT) | Reads host memory, logical CPU count, and free space on the application data volume on supported desktop operating systems; no shell utilities, cloud checks, or telemetry are used. |
 | RAG orchestration | `rust-rag-application` workspace crate | Combines retrieval with the provider trait, estimates token use with the existing Unicode word-boundary tokenizer, and returns validated structured citations. The estimate is not a model-native tokenizer. |
 
 ## Local indexing and retrieval
@@ -115,7 +129,8 @@ toolchain used for validation is Rust 1.100.1.
   the last document clears the model/dimension signature.
 - The database records both model identity (including its pinned revision) and
   vector dimension. A different model or dimension is rejected rather than
-  mixing vectors; delete the existing indexed documents before switching models.
+  mixing vectors. The CLI remains strict; the desktop model library can
+  transactionally regenerate stored chunk vectors before switching models.
 - Search uses exact cosine ranking and SQLite FTS5 BM25 ranking, then reciprocal
   rank fusion (default constant 60). It retains up to four times `top_k`
   candidates from each ranker. Filename, document-ID, and page-number filters
@@ -130,9 +145,10 @@ toolchain used for validation is Rust 1.100.1.
 
 - `LlmProvider` is an async trait with a streaming generation interface and
   model-availability check. Ollama uses `/api/tags` for local model detection
-  and `/api/generate` for NDJSON streaming; rust-rag never invokes Ollama's
-  model-pull endpoint. The CLI default is `qwen2.5:3b`, but users install and
-  select their own local model. The provider requests final-answer mode from
+  and `/api/generate` for NDJSON streaming; generation never pulls models. The
+  desktop model manager invokes `/api/pull` only after the user turns off
+  offline mode and confirms a specific download. The CLI default is
+  `qwen2.5:3b`, but users install and select their own local model. The provider requests final-answer mode from
   Ollama models that support a separate thinking field, rather than forwarding
   reasoning traces as answer text.
 - OpenAI, Gemini, Anthropic, and OpenAI-compatible endpoints use their
@@ -166,7 +182,42 @@ toolchain used for validation is Rust 1.100.1.
   `insufficient_evidence` flag. `chat` maintains a bounded short conversation
   history but reruns retrieval for every turn.
 
+## Desktop setup and model management
+
+- The first-run wizard is English/Turkish and defaults to local Ollama with
+  offline mode enabled. Selecting an external API requires provider selection,
+  explicit disclosure confirmation, and a user-supplied key; the key is saved
+  with the OS credential store. No API is silently selected as a fallback.
+- RAM, available disk space, CPU count, Ollama executable presence/version,
+  service reachability, and installed model sizes/quantization are queried
+  locally. Installed model metadata comes from Ollama `/api/tags`; displayed
+  Qwen3 resource requirements are estimates, not measured guarantees.
+- Model management only accepts a loopback Ollama endpoint and never launches
+  an installer. Each download requires online mode plus an explicit UI
+  confirmation. Ollama owns resumability for its pull endpoint. Embedding
+  assets use pinned HTTPS revisions, report per-asset progress, retain partial
+  files for HTTP Range resume, and support cancellation/retry.
+- Embedding downloads store a local SHA-256 manifest and a user-triggered
+  verification recomputes file hashes. This manifest detects later local
+  changes; it is not an independently signed upstream checksum. Existing
+  caches without a manifest are reported as unverified until explicitly
+  downloaded through the desktop manager.
+- Before deleting a cache, the desktop rejects the selected model or one used
+  by the current index. Changing an indexed model requires confirmation;
+  SQLite re-embeds all stored chunk text in a transaction and updates the model
+  signature only after successful inference. Documents, chunks, citations, and
+  lexical search rows remain in place.
+
 ## Known limitations
+
+- The browser preview is an interface-only mode: no fake documents, model
+  inference, provider connectivity, or indexing is supplied. Real operations
+  require the Tauri backend. Native Tauri builds require platform GTK/WebKit
+  development libraries on Linux. Windows and macOS native builds have not
+  been verified from the current Linux environment. The Debian release builds
+  here, but launching the GUI remains unverified because this Codespaces
+  session has no X11/Wayland display.
+- Desktop chat transcript persistence is not implemented.
 
 - OCR is not implemented. A textless PDF is reported as requiring OCR, which
   can also include a genuinely blank PDF.
@@ -189,9 +240,9 @@ toolchain used for validation is Rust 1.100.1.
 - Semantic search scans all embeddings from disk for each query. This limits
   latency as the corpus grows, though it does not retain the full vector corpus
   in application memory.
-- Model downloads use HTTPS and pinned upstream revisions but do not yet verify
-  asset checksums or provide resume/progress reporting. A failed transfer can
-  be retried by running the explicit download command again.
+- The embedding integrity manifest is locally generated after a pinned HTTPS
+  download and is not a publisher-signed checksum. A malicious model host or
+  compromised first transfer is not detected by this local baseline.
 - Live external APIs were not tested. Ollama was smoke-tested locally, but
   provider API schemas and model identifiers can change; `providers check`
   verifies endpoint model availability, but does not guarantee generation

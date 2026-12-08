@@ -1,0 +1,13 @@
+{
+  "forwardPorts": [1420],
+  "portsAttributes": {
+    "1420": {
+      "label": "rust-rag browser preview",
+      "onAutoForward": "notify",
+      "visibility": "private"
+    }
+  },
+  "otherPortsAttributes": {
+    "visibility": "private"
+  }
+}

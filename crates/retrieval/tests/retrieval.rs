@@ -169,6 +169,14 @@ fn retrieves_turkish_and_english_text_and_keeps_source_metadata() {
         Some("Search Notes")
     );
     assert!(english_results[0].text.contains("English retrieval"));
+
+    let preview = store
+        .preview_document(english.metadata.id.as_str(), 10)
+        .expect("document preview should succeed");
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].page_number, None);
+    assert_eq!(preview[0].section_title.as_deref(), Some("Search Notes"));
+    assert!(preview[0].text.contains("English retrieval"));
 }
 
 #[test]
@@ -285,6 +293,49 @@ fn rejects_model_and_dimension_changes_until_index_is_rebuilt() {
         ),
         Err(RetrievalError::IncompatibleEmbeddingDimension { .. })
     ));
+}
+
+#[test]
+fn embedding_reindex_updates_vectors_and_model_signature_atomically() {
+    let directory = TestDirectory::new();
+    let document = ingest("reembed.txt", "multilingual embedding migration");
+    let mut store = Store::open(directory.database()).expect("database should open");
+    let mut original = MockProvider::hashed();
+    store
+        .index_document(&document, &mut original, IndexingOptions::default())
+        .expect("document should index");
+
+    let mut replacement = MockProvider {
+        model_id: "replacement-model".to_owned(),
+        ..MockProvider::hashed()
+    };
+    assert_eq!(
+        store
+            .embedding_model_id()
+            .expect("signature should be readable")
+            .as_deref(),
+        Some("deterministic-test-model")
+    );
+    assert_eq!(
+        store
+            .reindex_embeddings(&mut replacement, 1)
+            .expect("re-embedding should succeed"),
+        1
+    );
+    assert_eq!(
+        store
+            .embedding_model_id()
+            .expect("new signature should be readable")
+            .as_deref(),
+        Some("replacement-model")
+    );
+    assert_eq!(
+        store
+            .search("migration", &mut replacement, &SearchOptions::default())
+            .expect("search with replacement model should succeed")[0]
+            .filename,
+        "reembed.txt"
+    );
 }
 
 #[test]

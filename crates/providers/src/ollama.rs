@@ -41,6 +41,25 @@ impl OllamaProvider {
             .join(path)
             .map_err(|_| LlmError::Configuration("Ollama endpoint path is invalid".to_owned()))
     }
+
+    pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+        let response =
+            send_uncancellable("Ollama", self.client.get(self.api_url("api/tags")?)).await?;
+        let models: OllamaTags = response
+            .json()
+            .await
+            .map_err(|_| LlmError::InvalidResponse { provider: "Ollama" })?;
+        let mut names: Vec<_> = models
+            .models
+            .into_iter()
+            .flat_map(|entry| [Some(entry.name), entry.model])
+            .flatten()
+            .filter(|name| !name.trim().is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
 }
 
 #[async_trait]
@@ -58,15 +77,11 @@ impl LlmProvider for OllamaProvider {
     }
 
     async fn check_availability(&self) -> Result<ModelAvailability, LlmError> {
-        let response =
-            send_uncancellable("Ollama", self.client.get(self.api_url("api/tags")?)).await?;
-        let models: OllamaTags = response
-            .json()
-            .await
-            .map_err(|_| LlmError::InvalidResponse { provider: "Ollama" })?;
-        let available = models.models.iter().any(|entry| {
-            entry.name == self.model || entry.model.as_deref() == Some(self.model.as_str())
-        });
+        let available = self
+            .list_models()
+            .await?
+            .iter()
+            .any(|model| model == &self.model);
         Ok(ModelAvailability {
             provider: self.id(),
             model: self.model.clone(),

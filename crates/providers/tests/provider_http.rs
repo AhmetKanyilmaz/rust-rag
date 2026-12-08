@@ -152,6 +152,26 @@ async fn ollama_checks_selected_model_availability_without_downloading() {
 }
 
 #[tokio::test]
+async fn ollama_lists_installed_models() {
+    let (endpoint, server) = mock_server(
+        "200 OK",
+        "application/json",
+        r#"{"models":[{"name":"qwen:latest","model":"qwen:latest"},{"name":"qwen:latest","model":"qwen:latest"}]}"#,
+    )
+    .await;
+    let provider = OllamaProvider::new(endpoint, "qwen:latest", Duration::from_secs(3))
+        .expect("Ollama provider should initialize");
+
+    let models = provider
+        .list_models()
+        .await
+        .expect("tags response should be parsed");
+    let request = server.await.expect("mock server should finish");
+    assert_eq!(models, ["qwen:latest"]);
+    assert!(request.starts_with("GET /v1/api/tags "));
+}
+
+#[tokio::test]
 async fn ollama_streams_ndjson_generation() {
     let (endpoint, server) = mock_server(
         "200 OK",

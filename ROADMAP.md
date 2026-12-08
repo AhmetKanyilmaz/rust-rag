@@ -73,8 +73,42 @@ implementation; model files are never downloaded automatically.
   route; keep model downloads explicit and outside the offline run.
 - [x] Document measured results, commands, and limitations in `BENCHMARKS.md`
   and `TESTING.md`; link them from the README.
-- [ ] Validate performance on the 16 GB RAM / 4 GB VRAM target and test Windows,
-  Linux, and macOS builds.
+- [ ] Validate performance on the 16 GB RAM / 4 GB VRAM target and test Windows
+  and macOS builds; Linux packaging is validated in Phase 6.
+
+## Phase 6 — Desktop application and user interface
+
+- [x] Add a Tauri 2 composition root that reuses the existing RAG crates.
+- [x] Add typed IPC commands/events for settings, documents, models, progress,
+  streaming answers, and cancellation; keep blocking tasks off the UI runtime.
+- [x] Build a responsive three-column React interface with chat, source
+  citations/previews, document management, model status, and provider settings.
+- [x] Add English/Turkish strings, light/dark themes, and an explicitly labeled
+  browser preview that never substitutes mock answers or documents.
+- [x] Store remote provider API keys in the OS credential store; restrict Tauri
+  capabilities and CSP, validate IPC input, and keep forwarded preview ports
+  private.
+- [x] Add frontend tests and document desktop/preview setup and Linux packages.
+- [x] Compile the native Linux Tauri app, pass IPC tests, and produce a Debian
+  release package after installing GTK/WebKit development packages.
+- [ ] Launch and exercise the Linux desktop GUI, then verify native desktop
+  builds on Windows and macOS.
+
+## Phase 7 — Model management and first-run setup
+
+- [x] Add an English/Turkish first-run wizard for local Ollama or explicitly
+  selected external APIs; preserve API keys only in OS credential storage.
+- [x] Detect local memory, free disk space, CPU count, Ollama installation and
+  service state, plus actual installed-model metadata.
+- [x] Add installed/available model library tabs for Qwen3 1.7B, 4B, 8B, custom
+  Ollama tags, and actual local size/parameter/quantization metadata.
+- [x] Add explicit, cancellable Ollama and embedding downloads with progress,
+  retry and supported resume; require online mode and a per-download consent.
+- [x] Manage E5 Small and quantized BGE-M3 caches, local SHA-256 integrity
+  manifests, safe deletion, and confirmed transactional re-embedding.
+- [x] Add deterministic local HTTP download-resume and mock re-embedding tests;
+  no real model weights are used by the default test suite.
+- [x] Run full workspace, frontend, Clippy, and native Linux release validation.
 
 ## Ongoing acceptance criteria
 

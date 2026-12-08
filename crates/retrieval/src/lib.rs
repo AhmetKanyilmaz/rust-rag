@@ -8,10 +8,11 @@ mod store;
 pub use embedding::{EmbeddingProvider, FastEmbedProvider, InputKind};
 pub use error::RetrievalError;
 pub use models::{
-    EmbeddingModelDescriptor, LocalEmbeddingModel, download_model, embedding_models,
-    model_is_downloaded,
+    EmbeddingModelDescriptor, LocalEmbeddingModel, ModelDownloadProgress, delete_model_cache,
+    download_model, download_model_with_progress, embedding_models, model_has_integrity_manifest,
+    model_is_downloaded, verify_model_integrity,
 };
 pub use store::{
-    IndexOutcome, IndexedDocument, IndexingOptions, SearchFilter, SearchOptions, SearchResult,
-    Store,
+    DocumentChunkPreview, IndexOutcome, IndexedDocument, IndexingOptions, SearchFilter,
+    SearchOptions, SearchResult, Store,
 };

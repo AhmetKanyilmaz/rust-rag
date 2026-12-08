@@ -1,0 +1,241 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use rust_rag_providers::{GenerationSettings, ProviderKind};
+use rust_rag_retrieval::LocalEmbeddingModel;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+const KEYRING_SERVICE: &str = "org.rust-rag.desktop";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSettings {
+    pub locale: String,
+    pub setup_completed: bool,
+    pub provider: String,
+    pub model: String,
+    pub endpoint: String,
+    pub embedding_model: String,
+    pub top_k: usize,
+    pub context_token_budget: usize,
+    pub context_window: usize,
+    pub max_output_tokens: usize,
+    pub temperature: f32,
+    pub offline_mode: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            locale: "en".to_owned(),
+            setup_completed: false,
+            provider: "ollama".to_owned(),
+            model: "qwen2.5:3b".to_owned(),
+            endpoint: "http://127.0.0.1:11434".to_owned(),
+            embedding_model: "multilingual-e5-small".to_owned(),
+            top_k: 5,
+            context_token_budget: 4_096,
+            context_window: 8_192,
+            max_output_tokens: 512,
+            temperature: 0.2,
+            offline_mode: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsResponse {
+    #[serde(flatten)]
+    pub settings: DesktopSettings,
+    pub api_key_configured: bool,
+    pub credential_store_error: Option<String>,
+}
+
+impl DesktopSettings {
+    pub fn provider_kind(&self) -> Result<ProviderKind, String> {
+        ProviderKind::from_str(&self.provider).map_err(|error| error.to_string())
+    }
+
+    pub fn embedding_kind(&self) -> Result<LocalEmbeddingModel, String> {
+        LocalEmbeddingModel::from_str(&self.embedding_model).map_err(|error| error.to_string())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.locale.as_str(), "en" | "tr") {
+            return Err("language must be English or Turkish".to_owned());
+        }
+        let provider = self.provider_kind()?;
+        if self.model.trim().is_empty() || self.model.len() > 256 {
+            return Err("model name must contain 1 to 256 characters".to_owned());
+        }
+        validate_endpoint(&self.endpoint)?;
+        self.embedding_kind()?;
+        if !(1..=50).contains(&self.top_k) {
+            return Err("top-k must be between 1 and 50".to_owned());
+        }
+        if !(256..=65_536).contains(&self.context_token_budget)
+            || !(256..=65_536).contains(&self.context_window)
+        {
+            return Err("context limits must be between 256 and 65536 tokens".to_owned());
+        }
+        if !(1..=8_192).contains(&self.max_output_tokens) {
+            return Err("maximum output tokens must be between 1 and 8192".to_owned());
+        }
+        GenerationSettings {
+            context_window: self.context_window,
+            max_output_tokens: self.max_output_tokens,
+            temperature: self.temperature,
+        }
+        .validate()
+        .map_err(|error| error.to_string())?;
+        if provider == ProviderKind::Ollama && self.endpoint.trim().is_empty() {
+            return Err("Ollama endpoint must not be empty".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn validate_endpoint(value: &str) -> Result<(), String> {
+    if value.len() > 2_048 {
+        return Err("provider endpoint must be at most 2048 characters".to_owned());
+    }
+    let url = Url::parse(value).map_err(|_| "provider endpoint must be a valid URL")?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err("provider endpoint must not contain credentials or a fragment".to_owned());
+    }
+    let loopback = url
+        .host_str()
+        .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err("provider endpoint must use HTTPS or loopback HTTP".to_owned());
+    }
+    Ok(())
+}
+
+pub fn load(path: &Path) -> Result<DesktopSettings, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let settings: DesktopSettings = serde_json::from_slice(&bytes)
+                .map_err(|_| "desktop settings file is invalid JSON".to_owned())?;
+            settings.validate()?;
+            Ok(settings)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(DesktopSettings::default())
+        }
+        Err(_) => Err("desktop settings could not be read".to_owned()),
+    }
+}
+
+pub fn save(path: &Path, settings: &DesktopSettings) -> Result<(), String> {
+    settings.validate()?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "desktop settings path has no parent directory".to_owned())?;
+    fs::create_dir_all(parent).map_err(|_| "desktop settings directory could not be created")?;
+    let temporary_path = temporary_path(path);
+    let bytes =
+        serde_json::to_vec_pretty(settings).map_err(|_| "desktop settings could not be encoded")?;
+    let write_result = fs::write(&temporary_path, bytes)
+        .map_err(|_| "desktop settings could not be written")
+        .and_then(|()| {
+            fs::rename(&temporary_path, path)
+                .map_err(|_| "desktop settings could not be saved atomically")
+        });
+    if write_result.is_err() {
+        let _ = fs::remove_file(temporary_path);
+    }
+    write_result.map_err(str::to_owned)
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
+}
+
+pub fn store_api_key(provider: ProviderKind, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.len() > 4_096 {
+        return Err("API key must contain 1 to 4096 characters".to_owned());
+    }
+    let entry = keyring::Entry::new(KEYRING_SERVICE, provider.id())
+        .map_err(|_| "operating-system credential storage is unavailable".to_owned())?;
+    entry
+        .set_password(value)
+        .map_err(|_| "API key could not be saved in operating-system credential storage".to_owned())
+}
+
+pub fn load_api_key(provider: ProviderKind) -> Result<Option<String>, String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, provider.id())
+        .map_err(|_| "operating-system credential storage is unavailable".to_owned())?;
+    match entry.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => {
+            Err("API key could not be read from operating-system credential storage".to_owned())
+        }
+    }
+}
+
+pub fn api_key_is_configured(provider: ProviderKind) -> Result<bool, String> {
+    Ok(load_api_key(provider)?.is_some())
+}
+
+pub fn remove_api_key(provider: ProviderKind) -> Result<(), String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, provider.id())
+        .map_err(|_| "operating-system credential storage is unavailable".to_owned())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => {
+            Err("API key could not be removed from operating-system credential storage".to_owned())
+        }
+    }
+}
+
+pub fn provider_timeout() -> Duration {
+    Duration::from_secs(120)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_local_and_validate() {
+        let settings = DesktopSettings::default();
+        assert!(settings.offline_mode);
+        assert_eq!(settings.provider, "ollama");
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn remote_http_and_endpoint_credentials_are_rejected() {
+        let settings = DesktopSettings {
+            endpoint: "http://example.com/v1".to_owned(),
+            ..DesktopSettings::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = DesktopSettings {
+            endpoint: "https://user:password@example.com/v1".to_owned(),
+            ..DesktopSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn generation_limits_and_locale_are_validated() {
+        let settings = DesktopSettings {
+            temperature: f32::NAN,
+            ..DesktopSettings::default()
+        };
+        assert!(settings.validate().is_err());
+        let settings = DesktopSettings {
+            locale: "fr".to_owned(),
+            ..DesktopSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+}

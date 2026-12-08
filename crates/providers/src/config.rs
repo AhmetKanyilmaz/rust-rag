@@ -73,6 +73,52 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
+    pub fn from_values(
+        kind: ProviderKind,
+        model: String,
+        endpoint: String,
+        api_key: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self, LlmError> {
+        let endpoint = endpoint.trim_end_matches('/').to_owned();
+        if endpoint.is_empty() {
+            return Err(LlmError::Configuration(
+                "provider endpoint must not be empty".to_owned(),
+            ));
+        }
+        if model.trim().is_empty() {
+            return Err(LlmError::Configuration(
+                "provider model name must not be empty".to_owned(),
+            ));
+        }
+        if timeout.is_zero() {
+            return Err(LlmError::Configuration(
+                "provider timeout must be greater than zero".to_owned(),
+            ));
+        }
+        let api_key = api_key
+            .filter(|value| !value.trim().is_empty())
+            .map(SecretString::from);
+        if let Some(provider) = match kind {
+            ProviderKind::OpenAi => Some("OpenAI"),
+            ProviderKind::Gemini => Some("Gemini"),
+            ProviderKind::Anthropic => Some("Anthropic"),
+            ProviderKind::Ollama | ProviderKind::OpenAiCompatible => None,
+        } && api_key.is_none()
+        {
+            return Err(LlmError::Configuration(format!(
+                "an API key is required for the {provider} provider"
+            )));
+        }
+        Ok(Self {
+            kind,
+            model,
+            endpoint,
+            api_key,
+            timeout,
+        })
+    }
+
     pub fn from_env(kind: ProviderKind, model_override: Option<&str>) -> Result<Self, LlmError> {
         let (endpoint_variable, model_variable, default_endpoint, default_model, key_variable) =
             match kind {
