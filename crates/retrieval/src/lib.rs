@@ -13,6 +13,7 @@ pub use models::{
     model_is_downloaded, verify_model_integrity,
 };
 pub use store::{
-    DocumentChunkPreview, IndexOutcome, IndexedDocument, IndexingOptions, SearchFilter,
-    SearchOptions, SearchResult, Store,
+    ConversationHistory, ConversationSummary, DEFAULT_WORKSPACE_ID, DocumentChunkPreview,
+    DocumentListOptions, IndexOutcome, IndexedDocument, IndexingOptions, SearchFilter,
+    SearchOptions, SearchResult, Store, StoredMessage, Workspace, WorkspaceDocument,
 };

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use rust_rag_providers::CancellationToken;
+use rust_rag_retrieval::Store;
 use settings::DesktopSettings;
 use tauri::{Manager, Wry};
 
@@ -40,6 +41,11 @@ pub fn run() -> Result<(), tauri::Error> {
             std::fs::create_dir_all(&data_dir)?;
             let settings_path = data_dir.join("settings.json");
             let settings = settings::load(&settings_path).map_err(std::io::Error::other)?;
+            let mut store =
+                Store::open(data_dir.join("index.sqlite3")).map_err(std::io::Error::other)?;
+            store
+                .recover_interrupted_messages()
+                .map_err(std::io::Error::other)?;
             if !app.manage(AppState::new(data_dir, settings)) {
                 return Err(
                     std::io::Error::other("desktop application state already exists").into(),
@@ -52,8 +58,26 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::save_settings,
             commands::remove_api_key,
             commands::list_documents,
+            commands::list_workspaces,
+            commands::create_workspace,
+            commands::rename_workspace,
+            commands::delete_workspace,
+            commands::list_workspace_documents,
+            commands::remove_workspace_document,
+            commands::list_conversations,
+            commands::create_conversation,
+            commands::get_conversation_messages,
+            commands::rename_conversation,
+            commands::delete_conversation,
+            commands::export_conversation,
+            commands::write_export_file,
+            commands::backup_workspace,
+            commands::restore_workspace,
             commands::preview_document,
+            commands::preview_workspace_document,
             commands::index_documents,
+            commands::reindex_workspace_document,
+            commands::open_original_document,
             commands::delete_document,
             commands::list_embedding_models,
             commands::get_system_overview,

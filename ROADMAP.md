@@ -110,6 +110,30 @@ implementation; model files are never downloaded automatically.
   no real model weights are used by the default test suite.
 - [x] Run full workspace, frontend, Clippy, and native Linux release validation.
 
+## Phase 8 — Persistent chat, workspaces, and document management
+
+- [x] Add transactional, versioned SQLite migrations for workspaces, document
+  memberships, conversations, and messages while preserving existing indexes.
+- [x] Persist streamed, cancelled, interrupted, and completed messages with
+  structured citations; support local titles, conversation search, rename,
+  delete, retry, and edit.
+- [x] Scope document membership, browsing, and both retrieval rankers to the
+  active workspace without duplicating document vectors.
+- [x] Add workspace CRUD and switching, confirmation before deletion, bounded
+  conversation history, and citation availability for removed sources.
+- [x] Add document search/filter/sort, source availability, preview, original
+  file opening, reindexing, and per-workspace removal.
+- [x] Export conversations to Markdown/JSON and back up/restore workspaces with
+  archive/path validation, size bounds, SHA-256 checks, and safe rollback.
+- [x] Add localized persistent conversation controls, workspace selection,
+  document library actions, and confirmation/error states.
+- [x] Run full Rust workspace check, Clippy, tests, frontend lint/typecheck/tests
+  and production build, native Linux Tauri package build, and `git diff --check`.
+- [x] Finalize Phase 8: re-verify desktop frontend tests (12 passed), desktop IPC
+  tests (12 passed), frontend lint/typecheck, full workspace tests (76 passed,
+  1 model-dependent test ignored), and `git diff --check`; reclaim build-artifact
+  disk space before running validation.
+
 ## Ongoing acceptance criteria
 
 - No mandatory cloud services, telemetry, paid dependencies, or hardcoded

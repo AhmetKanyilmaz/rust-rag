@@ -113,6 +113,9 @@ export function SourcePanel({
                 )}
               </span>
               <strong className="source-filename">{citation.filename}</strong>
+              {!citation.sourceAvailable && (
+                <span className="inline-warning">{t("historicalSourceUnavailable")}</span>
+              )}
               <span className="source-excerpt">{citation.excerpt}</span>
             </button>
           ))}

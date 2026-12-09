@@ -1,5 +1,12 @@
 import { useRef } from "react";
-import { FilePlus2, FileText, Trash2 } from "lucide-react";
+import {
+  ExternalLink,
+  FilePlus2,
+  FileText,
+  RotateCcw,
+  Search,
+  Trash2,
+} from "lucide-react";
 
 import { translate } from "../lib/i18n";
 import type {
@@ -14,10 +21,18 @@ type Props = {
   selectedDocumentId: string | null;
   progress: IndexProgress | null;
   previewMode: boolean;
+  search: string;
+  sortBy: string;
+  fileType: string;
   onChooseFiles: () => void;
   onPreviewFile: () => void;
+  onSearchChange: (value: string) => void;
+  onSortChange: (value: string) => void;
+  onFileTypeChange: (value: string) => void;
   onSelectDocument: (document: IndexedDocument) => void;
   onDeleteDocument: (document: IndexedDocument) => void;
+  onReindexDocument: (document: IndexedDocument) => void;
+  onOpenOriginal: (document: IndexedDocument) => void;
 };
 
 export function DocumentsPanel({
@@ -26,10 +41,18 @@ export function DocumentsPanel({
   selectedDocumentId,
   progress,
   previewMode,
+  search,
+  sortBy,
+  fileType,
   onChooseFiles,
   onPreviewFile,
+  onSearchChange,
+  onSortChange,
+  onFileTypeChange,
   onSelectDocument,
   onDeleteDocument,
+  onReindexDocument,
+  onOpenOriginal,
 }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const t = (key: Parameters<typeof translate>[1]) =>
@@ -103,6 +126,45 @@ export function DocumentsPanel({
         </div>
       )}
 
+      <div className="document-filters">
+        <label className="search-field">
+          <Search size={15} aria-hidden="true" />
+          <span className="sr-only">{t("searchDocuments")}</span>
+          <input
+            value={search}
+            onChange={(event) => onSearchChange(event.target.value)}
+            placeholder={t("searchDocuments")}
+            maxLength={256}
+          />
+        </label>
+        <label>
+          <span className="sr-only">{t("sortDocuments")}</span>
+          <select
+            value={sortBy}
+            onChange={(event) => onSortChange(event.target.value)}
+            aria-label={t("sortDocuments")}
+          >
+            <option value="filename">{t("sortName")}</option>
+            <option value="size">{t("sortSize")}</option>
+            <option value="type">{t("sortType")}</option>
+            <option value="imported">{t("sortImported")}</option>
+          </select>
+        </label>
+        <label>
+          <span className="sr-only">{t("filterFormat")}</span>
+          <select
+            value={fileType}
+            onChange={(event) => onFileTypeChange(event.target.value)}
+            aria-label={t("filterFormat")}
+          >
+            <option value="">{t("allFormats")}</option>
+            <option value="pdf">PDF</option>
+            <option value="docx">DOCX</option>
+            <option value="txt">TXT</option>
+            <option value="markdown">Markdown</option>
+          </select>
+        </label>
+      </div>
       <div className="list-heading">
         <h2>{t("indexedDocuments")}</h2>
         <span className="count-pill">{documents.length}</span>
@@ -134,9 +196,33 @@ export function DocumentsPanel({
                 <span className="document-main">
                   <strong>{document.filename}</strong>
                   <span>
-                    {document.fileType} · {document.chunkCount} {t("chunks")}
+                    {document.fileType} · {formatBytes(document.fileSize)} ·{" "}
+                    {document.chunkCount} {t("chunks")}
                   </span>
+                  {!document.sourceAvailable && (
+                    <span className="inline-warning">{t("sourceUnavailable")}</span>
+                  )}
                 </span>
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => onOpenOriginal(document)}
+                disabled={!document.sourceAvailable}
+                aria-label={`${t("openOriginal")} ${document.filename}`}
+                title={t("openOriginal")}
+              >
+                <ExternalLink size={15} />
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => onReindexDocument(document)}
+                disabled={!document.sourceAvailable}
+                aria-label={`${t("reindexDocument")} ${document.filename}`}
+                title={t("reindexDocument")}
+              >
+                <RotateCcw size={15} />
               </button>
               <button
                 type="button"
@@ -153,4 +239,16 @@ export function DocumentsPanel({
       )}
     </section>
   );
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB"];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value.toFixed(1)} ${units[unitIndex]}`;
 }

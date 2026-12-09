@@ -1,11 +1,13 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 import type {
   AppSettings,
   ChatEvent,
   ChatRequest,
+  ConversationMessage,
+  ConversationSummary,
   DocumentChunkPreview,
   EmbeddingModelStatus,
   IndexFileResult,
@@ -16,6 +18,7 @@ import type {
   ProviderStatus,
   SettingsResponse,
   SystemOverview,
+  Workspace,
 } from "../types";
 
 const isPreview =
@@ -90,18 +93,119 @@ export const bridge = {
     return invoke("remove_api_key");
   },
 
-  async listDocuments(): Promise<IndexedDocument[]> {
+  async listWorkspaces(): Promise<Workspace[]> {
     if (isPreview) return [];
     requireTauri();
-    return invoke<IndexedDocument[]>("list_documents");
+    return invoke<Workspace[]>("list_workspaces");
+  },
+
+  async createWorkspace(name: string): Promise<Workspace> {
+    requireTauri();
+    return invoke<Workspace>("create_workspace", {
+      workspaceId: crypto.randomUUID(),
+      name,
+    });
+  },
+
+  async renameWorkspace(workspaceId: string, name: string): Promise<void> {
+    requireTauri();
+    return invoke("rename_workspace", { workspaceId, name });
+  },
+
+  async deleteWorkspace(workspaceId: string): Promise<void> {
+    requireTauri();
+    return invoke("delete_workspace", {
+      workspaceId,
+      confirmDelete: true,
+    });
+  },
+
+  async listDocuments(
+    workspaceId: string,
+    query = "",
+    sortBy = "name",
+    descending = false,
+    fileType: string | null = null,
+  ): Promise<IndexedDocument[]> {
+    if (isPreview) return [];
+    requireTauri();
+    return invoke<IndexedDocument[]>("list_workspace_documents", {
+      request: {
+        workspaceId,
+        query: query || null,
+        fileType,
+        sortBy,
+        descending,
+        limit: 500,
+        offset: 0,
+      },
+    });
+  },
+
+  async listConversations(
+    workspaceId: string,
+    query = "",
+  ): Promise<ConversationSummary[]> {
+    if (isPreview) return [];
+    requireTauri();
+    return invoke<ConversationSummary[]>("list_conversations", {
+      workspaceId,
+      query: query || null,
+      limit: 50,
+      offset: 0,
+    });
+  },
+
+  async createConversation(workspaceId: string): Promise<ConversationSummary> {
+    requireTauri();
+    return invoke<ConversationSummary>("create_conversation", {
+      workspaceId,
+      conversationId: crypto.randomUUID(),
+    });
+  },
+
+  async getConversationMessages(
+    workspaceId: string,
+    conversationId: string,
+  ): Promise<ConversationMessage[]> {
+    requireTauri();
+    return invoke<ConversationMessage[]>("get_conversation_messages", {
+      workspaceId,
+      conversationId,
+    });
+  },
+
+  async renameConversation(
+    workspaceId: string,
+    conversationId: string,
+    title: string,
+  ): Promise<void> {
+    requireTauri();
+    return invoke("rename_conversation", { workspaceId, conversationId, title });
+  },
+
+  async deleteConversation(
+    workspaceId: string,
+    conversationId: string,
+  ): Promise<void> {
+    requireTauri();
+    return invoke("delete_conversation", {
+      workspaceId,
+      conversationId,
+      confirmDelete: true,
+    });
   },
 
   async previewDocument(
+    workspaceId: string,
     documentId: string,
   ): Promise<DocumentChunkPreview[]> {
     if (isPreview) return [];
     requireTauri();
-    return invoke<DocumentChunkPreview[]>("preview_document", { documentId });
+    return invoke<DocumentChunkPreview[]>("preview_workspace_document", {
+      workspaceId,
+      documentId,
+    });
   },
 
   async listEmbeddingModels(): Promise<EmbeddingModelStatus[]> {
@@ -222,9 +326,37 @@ export const bridge = {
     return Array.isArray(selection) ? selection : [selection];
   },
 
+  async chooseExportPath(
+    defaultName: string,
+    extension: "md" | "json" | "zip",
+  ): Promise<string | null> {
+    requireTauri();
+    return save({
+      defaultPath: defaultName,
+      filters: [
+        {
+          name: extension.toUpperCase(),
+          extensions: [extension],
+        },
+      ],
+    });
+  },
+
+  async chooseBackupFile(): Promise<string | null> {
+    requireTauri();
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "rust-rag workspace backup", extensions: ["zip"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
   async indexDocuments(
     paths: string[],
+    workspaceId: string,
     onProgress: (progress: IndexProgress) => void,
+    reindex = false,
   ): Promise<IndexFileResult[]> {
     requireTauri();
     const requestId = crypto.randomUUID();
@@ -237,16 +369,77 @@ export const bridge = {
     try {
       return await invoke<IndexFileResult[]>("index_documents", {
         requestId,
+        workspaceId,
         paths,
+        reindex,
       });
     } finally {
       unlisten();
     }
   },
 
-  async deleteDocument(documentId: string): Promise<boolean> {
+  async deleteDocument(workspaceId: string, documentId: string): Promise<void> {
     requireTauri();
-    return invoke<boolean>("delete_document", { documentId });
+    return invoke("remove_workspace_document", {
+      workspaceId,
+      documentId,
+      confirmDelete: true,
+    });
+  },
+
+  async reindexDocument(
+    workspaceId: string,
+    documentId: string,
+  ): Promise<IndexFileResult> {
+    requireTauri();
+    return invoke<IndexFileResult>("reindex_workspace_document", {
+      workspaceId,
+      documentId,
+    });
+  },
+
+  async openOriginalDocument(
+    workspaceId: string,
+    documentId: string,
+  ): Promise<void> {
+    requireTauri();
+    return invoke("open_original_document", { workspaceId, documentId });
+  },
+
+  async exportConversation(
+    workspaceId: string,
+    conversationId: string,
+    format: "markdown" | "json",
+  ): Promise<string> {
+    requireTauri();
+    return invoke<string>("export_conversation", {
+      workspaceId,
+      conversationId,
+      format,
+    });
+  },
+
+  async writeExportFile(
+    path: string,
+    contents: string,
+    extension: "md" | "json",
+  ): Promise<void> {
+    requireTauri();
+    return invoke("write_export_file", { path, contents, extension });
+  },
+
+  async backupWorkspace(workspaceId: string, path: string): Promise<void> {
+    requireTauri();
+    return invoke("backup_workspace", { workspaceId, path });
+  },
+
+  async restoreWorkspace(
+    workspaceId: string,
+    name: string,
+    path: string,
+  ): Promise<Workspace> {
+    requireTauri();
+    return invoke<Workspace>("restore_workspace", { workspaceId, name, path });
   },
 
   async checkProvider(confirmRemote: boolean): Promise<ProviderStatus> {

@@ -4,11 +4,12 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rusqlite::Connection;
 use rust_rag_ingestion::{IngestionConfig, ingest_bytes};
 use rust_rag_retrieval::{
-    EmbeddingProvider, FastEmbedProvider, IndexOutcome, IndexingOptions, InputKind,
-    LocalEmbeddingModel, RetrievalError, SearchFilter, SearchOptions, Store, embedding_models,
-    model_is_downloaded,
+    DEFAULT_WORKSPACE_ID, DocumentListOptions, EmbeddingProvider, FastEmbedProvider, IndexOutcome,
+    IndexingOptions, InputKind, LocalEmbeddingModel, RetrievalError, SearchFilter, SearchOptions,
+    Store, Workspace, embedding_models, model_is_downloaded,
 };
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -489,6 +490,229 @@ fn page_metadata_is_retained_and_filterable() {
         .expect("page-filtered search should succeed");
     assert!(!results.is_empty());
     assert!(results.iter().all(|result| result.page_number == Some(2)));
+}
+
+#[test]
+fn legacy_database_migrates_existing_documents_into_default_workspace() {
+    let directory = TestDirectory::new();
+    let connection = Connection::open(directory.database()).expect("legacy database should open");
+    connection
+        .execute_batch(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+             CREATE TABLE documents (
+                 document_id TEXT PRIMARY KEY NOT NULL,
+                 filename TEXT NOT NULL,
+                 file_type TEXT NOT NULL,
+                 file_hash TEXT NOT NULL
+             );
+             CREATE TABLE chunks (
+                 chunk_id TEXT PRIMARY KEY NOT NULL,
+                 document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+                 page_number INTEGER, section_title TEXT, start_offset INTEGER NOT NULL,
+                 end_offset INTEGER NOT NULL, content TEXT NOT NULL, embedding BLOB NOT NULL
+             );
+             CREATE VIRTUAL TABLE chunk_search USING fts5(
+                 chunk_id UNINDEXED, content, tokenize = 'unicode61 remove_diacritics 0'
+             );
+             INSERT INTO documents VALUES
+                 ('sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                  'legacy.txt', 'txt', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');",
+        )
+        .expect("legacy schema and document should be created");
+    drop(connection);
+
+    let store = Store::open(directory.database()).expect("legacy data should migrate");
+    assert_eq!(
+        store
+            .workspace(DEFAULT_WORKSPACE_ID)
+            .expect("default workspace should be created"),
+        Workspace {
+            id: DEFAULT_WORKSPACE_ID.to_owned(),
+            name: "Default".to_owned(),
+            created_at: store
+                .workspace(DEFAULT_WORKSPACE_ID)
+                .expect("default workspace should remain available")
+                .created_at,
+        }
+    );
+    assert_eq!(
+        store
+            .list_documents_in_workspace(
+                DEFAULT_WORKSPACE_ID,
+                DocumentListOptions {
+                    query: None,
+                    file_type: None,
+                    sort_by: "name",
+                    descending: false,
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .expect("legacy document should be in the default workspace")[0]
+            .filename,
+        "legacy.txt"
+    );
+}
+
+#[test]
+fn retrieval_is_strictly_scoped_to_workspace_memberships() {
+    let directory = TestDirectory::new();
+    let mut store = Store::open(directory.database()).expect("database should open");
+    store
+        .create_workspace("workspace-a", "Workspace A")
+        .expect("first workspace should be created");
+    store
+        .create_workspace("workspace-b", "Workspace B")
+        .expect("second workspace should be created");
+    let shared = ingest("shared.txt", "shared workspace retrieval evidence");
+    let mut provider = MockProvider::hashed();
+    store
+        .index_document_in_workspace(
+            &shared,
+            &mut provider,
+            IndexingOptions::default(),
+            "workspace-a",
+            None,
+            0,
+        )
+        .expect("document should be indexed in the first workspace");
+    assert!(matches!(
+        store
+            .index_document_in_workspace(
+                &shared,
+                &mut provider,
+                IndexingOptions::default(),
+                "workspace-b",
+                None,
+                0,
+            )
+            .expect("duplicate content should be shared without duplicate vectors"),
+        IndexOutcome::AlreadyIndexed { .. }
+    ));
+    store
+        .index_document_in_workspace(
+            &ingest("private.txt", "workspace b confidential evidence"),
+            &mut provider,
+            IndexingOptions::default(),
+            "workspace-b",
+            None,
+            0,
+        )
+        .expect("private document should be indexed in the second workspace");
+
+    let results = store
+        .search(
+            "evidence",
+            &mut provider,
+            &SearchOptions {
+                filter: SearchFilter {
+                    workspace_id: Some("workspace-a".to_owned()),
+                    ..SearchFilter::default()
+                },
+                ..SearchOptions::default()
+            },
+        )
+        .expect("workspace retrieval should succeed");
+    assert!(!results.is_empty());
+    assert!(results.iter().all(|result| result.filename == "shared.txt"));
+    assert!(
+        store
+            .workspace_has_document("workspace-a", &shared.metadata.id.to_string())
+            .expect("membership should be readable")
+    );
+    assert_eq!(
+        store
+            .list_documents_in_workspace(
+                "workspace-a",
+                DocumentListOptions {
+                    query: None,
+                    file_type: Some("txt"),
+                    sort_by: "filename",
+                    descending: false,
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .expect("case-insensitive document format filter should work")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cancelled_chat_and_citations_persist_and_edit_truncates_following_turns() {
+    let directory = TestDirectory::new();
+    let mut store = Store::open(directory.database()).expect("database should open");
+    store
+        .create_conversation("chat-1", DEFAULT_WORKSPACE_ID, "New conversation")
+        .expect("conversation should be created");
+    assert!(
+        store
+            .prepare_conversation_turn(
+                DEFAULT_WORKSPACE_ID,
+                "chat-1",
+                "user-1",
+                "assistant-1",
+                "What does this source say?",
+                None,
+            )
+            .expect("first turn should be stored")
+            .is_empty()
+    );
+    store
+        .update_assistant_message(
+            "assistant-1",
+            "A partial answer",
+            "cancelled",
+            r#"[{"sourceId":"S1","documentId":"sha256:deleted","chunkId":"chunk-1","filename":"old.txt","pageNumber":2,"excerpt":"saved excerpt"}]"#,
+            false,
+            None,
+        )
+        .expect("cancelled response should persist");
+    let history = store
+        .prepare_conversation_turn(
+            DEFAULT_WORKSPACE_ID,
+            "chat-1",
+            "user-2",
+            "assistant-2",
+            "Ask a follow-up",
+            None,
+        )
+        .expect("follow-up should start");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].answer, "A partial answer");
+    drop(store);
+
+    let mut store = Store::open(directory.database()).expect("database should reopen");
+    let messages = store
+        .conversation_messages(DEFAULT_WORKSPACE_ID, "chat-1")
+        .expect("stored messages should load");
+    assert_eq!(messages[1].status, "cancelled");
+    assert!(messages[1].citations_json.contains("saved excerpt"));
+    assert_eq!(
+        store
+            .conversation(DEFAULT_WORKSPACE_ID, "chat-1")
+            .expect("conversation should load")
+            .title,
+        "What does this source say?"
+    );
+
+    store
+        .prepare_conversation_turn(
+            DEFAULT_WORKSPACE_ID,
+            "chat-1",
+            "user-3",
+            "assistant-3",
+            "Reworded first question",
+            Some("user-1"),
+        )
+        .expect("editing a previous message should truncate its later turns");
+    let edited = store
+        .conversation_messages(DEFAULT_WORKSPACE_ID, "chat-1")
+        .expect("edited messages should load");
+    assert_eq!(edited.len(), 2);
+    assert_eq!(edited[0].content, "Reworded first question");
+    assert_eq!(edited[1].status, "streaming");
 }
 
 fn make_pdf(pages: &[&str]) -> Vec<u8> {

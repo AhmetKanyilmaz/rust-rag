@@ -10,6 +10,8 @@ local RAG path on a CPU-only Codespaces container; see
 adds a Tauri 2 desktop application and React/TypeScript interface; Phase 7
 adds first-run configuration and explicit model management. See
 the desktop setup section below for browser preview and native build commands.
+Phase 8 adds persistent, workspace-scoped conversations, document management,
+and validated workspace backup/restore.
 
 ## Project goals
 
@@ -198,6 +200,31 @@ The Tauri UI keeps API keys in the operating-system credential store and
 discloses remote provider use before network requests. There is no shell
 permission, telemetry, automatic model download, or remote fallback. The
 first-run wizard offers local Ollama or an explicitly selected external API.
+
+## Persistent desktop workspaces
+
+The desktop application stores conversations, messages, structured citations,
+workspace membership, and indexed documents in the existing local SQLite
+database. The sidebar can search, rename, export, and delete conversations;
+editing a question truncates later turns, and retrying an answer preserves the
+conversation record. Conversation history is restored from SQLite after
+restart, including cancelled/interrupted response state and citation excerpts.
+
+Workspaces isolate retrieval by membership without duplicating document
+vectors. The workspace selector scopes document import, search, preview,
+reindexing, and chat retrieval. Removing a document from one workspace keeps
+shared content available to other workspaces; citations remain in the chat and
+are marked unavailable when their source is no longer associated.
+
+The document library supports filename search, format filters, sorting,
+metadata and source availability, preview, reindexing, opening the original
+file, and deletion. Workspace backups include only the selected workspace's
+documents and conversations; standalone conversation export is available as
+Markdown or JSON. Restore validates archive structure, names, size limits,
+and SHA-256 document hashes before indexing. It never extracts archive paths
+directly. Restoring documents requires the already-downloaded embedding model
+to pass its local integrity check; restore does not download model weights.
+Exports contain no API credentials.
 System RAM, free disk space, Ollama availability, and installed model metadata
 are read from the local machine/service.
 

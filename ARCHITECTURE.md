@@ -10,6 +10,8 @@ end-to-end operation and documented measured limits in `BENCHMARKS.md`.
 Phase 6 adds a Tauri 2 desktop composition root and a React/TypeScript frontend.
 Phase 7 adds a bilingual first-run wizard and explicit local model management;
 native Linux compilation requires system GTK and WebKit development libraries.
+Phase 8 adds SQLite-backed conversations, workspace-scoped retrieval, document
+management, and validated local workspace backup/restore.
 
 ## Workspace boundaries
 
@@ -92,6 +94,7 @@ toolchain used for validation is Rust 1.100.1.
 | DOCX XML | `quick-xml` 0.38.x (MIT; Rust 1.56) | Streaming XML parser; its encoding feature handles declared XML encodings. DTDs are explicitly rejected. |
 | Unicode boundaries | `unicode-segmentation` 1.13.x (MIT OR Apache-2.0; Rust 1.85) | Unicode word-boundary iteration, including Turkish and combining marks, with valid UTF-8 offsets. |
 | File hash | `sha2` 0.10.x (MIT OR Apache-2.0) | Pure-Rust SHA-256 for stable document identity and duplicate detection. |
+| Restored entity IDs | `uuid` 1.x (MIT OR Apache-2.0) | Generates fresh conversation and message IDs on restore so imported records cannot collide with local IDs. |
 | HTTP client | `reqwest` 0.13.5 (MIT OR Apache-2.0) | Blocking + async rustls clients. Blocking HTTP is used only by explicit embedding-model downloads; async HTTP is used only for the selected LLM provider. Embedding inference and local index/search do not use HTTP. |
 | HTTP server | Axum | Not needed for the current CLI. Reassess if a local service boundary is required by the desktop UI. |
 | Serialization | Serde 1.x + `serde_json` 1.x | Used for explicit provider request/response payloads, untrusted evidence encoding, and JSON CLI answers; internal storage types are not serialized into the database. |
@@ -208,6 +211,52 @@ toolchain used for validation is Rust 1.100.1.
   signature only after successful inference. Documents, chunks, citations, and
   lexical search rows remain in place.
 
+## Persistent conversations, workspaces, and backups
+
+- The existing SQLite database is migrated in transactions using
+  `PRAGMA user_version`. Version 2 adds `workspaces` and
+  `workspace_documents`; pre-existing documents are associated with the
+  default workspace. Version 3 adds `conversations` and `messages`, with role
+  and status checks, foreign keys, and lookup indexes. SQLite uses foreign-key
+  enforcement, WAL, a five-second busy timeout, and bounded paginated listing.
+- Documents, chunks, FTS rows, and embeddings remain canonical and shared.
+  `workspace_documents` stores membership and source location, so adding the
+  same content to another workspace does not duplicate vectors. Both semantic
+  and lexical retrieval apply the selected workspace membership constraint.
+  Deleting a workspace moves its conversations and document memberships to the
+  default workspace; removing one membership preserves documents still used by
+  other workspaces.
+- Conversations and structured citations are stored locally. Chat IPC accepts
+  workspace/conversation/message IDs rather than caller-supplied history;
+  history is read from that conversation, capped to six recent turns and
+  4,000 characters per question/answer. Retrieved evidence is freshly
+  generated for every turn and citation payloads are not added to model
+  history. Streaming text is persisted incrementally; startup recovery marks
+  unfinished assistant messages interrupted. Retry/edit updates the selected
+  user message and removes later turns transactionally.
+- Workspace document IPC scopes search, preview, reindex, open, and deletion to
+  the workspace. Conversation message citations are retained after document
+  removal; the UI recomputes source availability against current workspace
+  membership rather than deleting historical citation data. Original files
+  remain at their imported paths. Restored source copies are stored under the
+  app data directory in `workspace-files/<workspace-id>/` using generated
+  content-hash filenames.
+- Conversation export supports Markdown and JSON without credential fields.
+  Workspace backup is a ZIP containing a JSON manifest and document content.
+  Restore rejects symbolic-link input, unknown/duplicate archive entries,
+  unsafe filenames, unsupported formats, path traversal, oversized archives,
+  and mismatched SHA-256 content. Archive entries are read by validated fixed
+  names, never extracted using paths from the archive. Documents are indexed
+  only after the configured local embedding model is already present and its
+  local integrity manifest verifies; restore never downloads model files.
+  A failed restore removes the new workspace memberships and its managed
+  document directory, while leaving any content shared with other workspaces.
+- Database reads and operations run through Tauri blocking workers. Workspace
+  and conversation search results are paginated rather than loading the full
+  database into the frontend. The frontend discards stale asynchronous results
+  after workspace changes to prevent prior workspace data appearing in the
+  newly selected view.
+
 ## Known limitations
 
 - The browser preview is an interface-only mode: no fake documents, model
@@ -217,8 +266,6 @@ toolchain used for validation is Rust 1.100.1.
   been verified from the current Linux environment. The Debian release builds
   here, but launching the GUI remains unverified because this Codespaces
   session has no X11/Wayland display.
-- Desktop chat transcript persistence is not implemented.
-
 - OCR is not implemented. A textless PDF is reported as requiring OCR, which
   can also include a genuinely blank PDF.
 - Encrypted PDFs are rejected; PDF reading order follows the parser's text

@@ -33,6 +33,37 @@ export type IndexedDocument = {
   fileType: string;
   fileHash: string;
   chunkCount: number;
+  fileSize: number;
+  sourceAvailable: boolean;
+  importedAt: string;
+};
+
+export type Workspace = {
+  id: string;
+  name: string;
+  createdAt: string;
+};
+
+export type ConversationSummary = {
+  id: string;
+  workspaceId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+};
+
+export type ConversationMessage = {
+  id: string;
+  conversationId: string;
+  position: number;
+  role: "user" | "assistant";
+  content: string;
+  status: "complete" | "streaming" | "cancelled" | "error" | "interrupted";
+  citations: Citation[];
+  insufficientEvidence: boolean;
+  error: string | null;
+  createdAt: string;
 };
 
 export type DocumentChunkPreview = {
@@ -121,6 +152,7 @@ export type Citation = {
   filename: string;
   pageNumber: number | null;
   excerpt: string;
+  sourceAvailable: boolean;
 };
 
 export type RagAnswer = {
@@ -136,8 +168,12 @@ export type ChatTurn = {
 
 export type ChatRequest = {
   generationId: string;
+  workspaceId: string;
+  conversationId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+  editMessageId: string | null;
   question: string;
-  history: ChatTurn[];
   confirmRemote: boolean;
   model: string;
 };

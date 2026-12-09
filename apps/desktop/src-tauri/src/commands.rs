@@ -1,30 +1,34 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::MutexGuard;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use rust_rag_application::{AnswerEvent, ChatTurn, Citation, RagAnswer, RagOptions, answer_stream};
-use rust_rag_ingestion::{IngestionConfig, ingest_file};
+use rust_rag_ingestion::{IngestionConfig, ingest_bytes, ingest_file};
 use rust_rag_providers::{
     GenerationSettings, LlmProvider, OllamaProvider, ProviderConfig, ProviderKind,
     cancellation_token,
 };
 use rust_rag_retrieval::{
-    FastEmbedProvider, IndexOutcome, IndexingOptions, LocalEmbeddingModel,
-    ModelDownloadProgress as EmbeddingDownloadProgress, SearchOptions, Store, delete_model_cache,
-    download_model_with_progress, embedding_models, model_has_integrity_manifest,
-    model_is_downloaded, verify_model_integrity,
+    ConversationHistory, DocumentListOptions, EmbeddingProvider, FastEmbedProvider, IndexOutcome,
+    IndexingOptions, LocalEmbeddingModel, ModelDownloadProgress as EmbeddingDownloadProgress,
+    SearchOptions, Store, delete_model_cache, download_model_with_progress, embedding_models,
+    model_has_integrity_manifest, model_is_downloaded, verify_model_integrity,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sysinfo::{Disks, System};
 use tauri::{AppHandle, Emitter, State};
 use tokio::runtime::Builder;
 use url::Url;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::AppState;
 use crate::settings::{self, DesktopSettings, SettingsResponse};
@@ -35,6 +39,12 @@ const MODEL_DOWNLOAD_EVENT: &str = "rust-rag://model-download";
 const MAX_FILES_PER_IMPORT: usize = 100;
 const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_QUESTION_CHARS: usize = 10_000;
+const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BACKUP_DOCUMENTS: usize = 1_000;
+const MAX_BACKUP_CONVERSATIONS: usize = 1_000;
+const MAX_BACKUP_MESSAGES: usize = 10_000;
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +56,107 @@ pub struct DocumentSummary {
     pub chunk_count: usize,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummary {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDocumentSummary {
+    pub document_id: String,
+    pub filename: String,
+    pub file_type: String,
+    pub file_hash: String,
+    pub chunk_count: usize,
+    pub file_size: u64,
+    pub source_available: bool,
+    pub imported_at: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub message_count: usize,
+}
+
+impl From<rust_rag_retrieval::ConversationSummary> for ConversationSummary {
+    fn from(summary: rust_rag_retrieval::ConversationSummary) -> Self {
+        Self {
+            id: summary.id,
+            workspace_id: summary.workspace_id,
+            title: summary.title,
+            created_at: summary.created_at,
+            updated_at: summary.updated_at,
+            message_count: summary.message_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationMessage {
+    pub id: String,
+    pub conversation_id: String,
+    pub position: usize,
+    pub role: String,
+    pub content: String,
+    pub status: String,
+    pub citations: Vec<CitationPayload>,
+    pub insufficient_evidence: bool,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceDocumentListRequest {
+    workspace_id: String,
+    query: Option<String>,
+    file_type: Option<String>,
+    sort_by: String,
+    descending: bool,
+    limit: usize,
+    offset: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkspaceBackupManifest {
+    format_version: u32,
+    workspace_name: String,
+    documents: Vec<BackupDocument>,
+    conversations: Vec<BackupConversation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupDocument {
+    document_id: String,
+    filename: String,
+    file_type: String,
+    file_hash: String,
+    file_size: u64,
+    archive_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupConversation {
+    id: String,
+    title: String,
+    created_at: String,
+    updated_at: String,
+    messages: Vec<ConversationMessage>,
+}
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddingModelStatus {
@@ -142,8 +253,12 @@ struct IndexProgress {
 #[serde(rename_all = "camelCase")]
 pub struct ChatRequest {
     pub generation_id: String,
+    pub workspace_id: String,
+    pub conversation_id: String,
+    pub user_message_id: String,
+    pub assistant_message_id: String,
+    pub edit_message_id: Option<String>,
     pub question: String,
-    pub history: Vec<ChatTurn>,
     pub confirm_remote: bool,
     pub model: String,
 }
@@ -166,15 +281,17 @@ struct RagAnswerPayload {
     insufficient_evidence: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CitationPayload {
-    source_id: String,
-    document_id: String,
-    chunk_id: String,
-    filename: String,
-    page_number: Option<u32>,
-    excerpt: String,
+pub struct CitationPayload {
+    pub source_id: String,
+    pub document_id: String,
+    pub chunk_id: String,
+    pub filename: String,
+    pub page_number: Option<u32>,
+    pub excerpt: String,
+    #[serde(default = "citation_source_available")]
+    pub source_available: bool,
 }
 
 impl From<RagAnswer> for RagAnswerPayload {
@@ -191,6 +308,7 @@ impl From<RagAnswer> for RagAnswerPayload {
                     filename: citation.filename,
                     page_number: citation.page_number,
                     excerpt: citation.excerpt,
+                    source_available: true,
                 })
                 .collect(),
             insufficient_evidence: answer.insufficient_evidence,
@@ -320,6 +438,430 @@ pub async fn list_documents(state: State<'_, AppState>) -> Result<Vec<DocumentSu
 }
 
 #[tauri::command]
+pub async fn list_workspaces(state: State<'_, AppState>) -> Result<Vec<WorkspaceSummary>, String> {
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|store| store.list_workspaces())
+            .map(|workspaces| {
+                workspaces
+                    .into_iter()
+                    .map(|workspace| WorkspaceSummary {
+                        id: workspace.id,
+                        name: workspace.name,
+                        created_at: workspace.created_at,
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "workspace listing worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn create_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    name: String,
+) -> Result<WorkspaceSummary, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|mut store| store.create_workspace(&workspace_id, &name))
+            .map(|workspace| WorkspaceSummary {
+                id: workspace.id,
+                name: workspace.name,
+                created_at: workspace.created_at,
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "workspace creation worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn rename_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    name: String,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|mut store| store.rename_workspace(&workspace_id, &name))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "workspace rename worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn delete_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    confirm_delete: bool,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    if !confirm_delete {
+        return Err("confirm workspace deletion before continuing".to_owned());
+    }
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
+        if !store
+            .delete_workspace(&workspace_id)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("workspace does not exist".to_owned());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "workspace deletion worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn list_workspace_documents(
+    state: State<'_, AppState>,
+    request: WorkspaceDocumentListRequest,
+) -> Result<Vec<WorkspaceDocumentSummary>, String> {
+    let WorkspaceDocumentListRequest {
+        workspace_id,
+        query,
+        file_type,
+        sort_by,
+        descending,
+        limit,
+        offset,
+    } = request;
+    validate_entity_id(&workspace_id, "workspace")?;
+    if query
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 256)
+    {
+        return Err("document search query exceeds 256 characters".to_owned());
+    }
+    if file_type
+        .as_ref()
+        .is_some_and(|value| !matches!(value.as_str(), "pdf" | "docx" | "txt" | "md" | "markdown"))
+    {
+        return Err("document format filter is invalid".to_owned());
+    }
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = Store::open(database_path).map_err(|error| error.to_string())?;
+        store
+            .list_documents_in_workspace(
+                &workspace_id,
+                DocumentListOptions {
+                    query: query.as_deref(),
+                    file_type: file_type.as_deref(),
+                    sort_by: &sort_by,
+                    descending,
+                    limit,
+                    offset,
+                },
+            )
+            .map(|documents| {
+                documents
+                    .into_iter()
+                    .map(|document| WorkspaceDocumentSummary {
+                        source_available: document
+                            .source_path
+                            .as_deref()
+                            .is_some_and(|path| Path::new(path).is_file()),
+                        document_id: document.document_id,
+                        filename: document.filename,
+                        file_type: document.file_type,
+                        file_hash: document.file_hash,
+                        chunk_count: document.chunk_count,
+                        file_size: document.file_size,
+                        imported_at: document.imported_at,
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "workspace document listing worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn remove_workspace_document(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    document_id: String,
+    confirm_delete: bool,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_document_id(&document_id)?;
+    if !confirm_delete {
+        return Err("confirm document removal before continuing".to_owned());
+    }
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
+        if !store
+            .remove_document_from_workspace(&workspace_id, &document_id)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("document does not exist in this workspace".to_owned());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "workspace document removal worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn list_conversations(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    query: Option<String>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<ConversationSummary>, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    if query
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 256)
+    {
+        return Err("conversation search query exceeds 256 characters".to_owned());
+    }
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|store| {
+                store.list_conversations(&workspace_id, query.as_deref(), limit, offset)
+            })
+            .map(|conversations| conversations.into_iter().map(Into::into).collect())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "conversation listing worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn create_conversation(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    conversation_id: String,
+) -> Result<ConversationSummary, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_entity_id(&conversation_id, "conversation")?;
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|mut store| {
+                store.create_conversation(&conversation_id, &workspace_id, "New conversation")
+            })
+            .map(Into::into)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "conversation creation worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn get_conversation_messages(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    conversation_id: String,
+) -> Result<Vec<ConversationMessage>, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_entity_id(&conversation_id, "conversation")?;
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = Store::open(database_path).map_err(|error| error.to_string())?;
+        conversation_message_payloads(&store, &workspace_id, &conversation_id)
+    })
+    .await
+    .map_err(|_| "conversation message worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn rename_conversation(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    conversation_id: String,
+    title: String,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_entity_id(&conversation_id, "conversation")?;
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|mut store| {
+                store.rename_conversation(&workspace_id, &conversation_id, &title)
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "conversation rename worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn delete_conversation(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    conversation_id: String,
+    confirm_delete: bool,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_entity_id(&conversation_id, "conversation")?;
+    if !confirm_delete {
+        return Err("confirm conversation deletion before continuing".to_owned());
+    }
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
+        if !store
+            .delete_conversation(&workspace_id, &conversation_id)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("conversation does not exist in this workspace".to_owned());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "conversation deletion worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn export_conversation(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    conversation_id: String,
+    format: String,
+) -> Result<String, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_entity_id(&conversation_id, "conversation")?;
+    if !matches!(format.as_str(), "markdown" | "json") {
+        return Err("conversation export format must be Markdown or JSON".to_owned());
+    }
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = Store::open(database_path).map_err(|error| error.to_string())?;
+        let conversation: ConversationSummary = store
+            .conversation(&workspace_id, &conversation_id)
+            .map_err(|error| error.to_string())?
+            .into();
+        let messages = conversation_message_payloads(&store, &workspace_id, &conversation_id)?;
+        if format == "json" {
+            let exported = serde_json::to_string_pretty(&serde_json::json!({
+                "formatVersion": 1,
+                "workspaceId": workspace_id,
+                "conversation": conversation,
+                "messages": messages,
+            }))
+            .map_err(|_| "conversation export could not be encoded".to_owned())?;
+            if exported.len() > MAX_BACKUP_MANIFEST_BYTES as usize {
+                return Err("conversation export exceeds the 64 MiB limit".to_owned());
+            }
+            return Ok(exported);
+        }
+        let mut markdown = format!("# {}\n\n", conversation.title);
+        for message in messages {
+            let heading = if message.role == "user" {
+                "User"
+            } else {
+                "Assistant"
+            };
+            markdown.push_str(&format!("## {heading}\n\n{}\n\n", message.content));
+            for citation in message.citations {
+                let page = citation
+                    .page_number
+                    .map(|number| format!(" · page {number}"))
+                    .unwrap_or_default();
+                let availability = if citation.source_available {
+                    ""
+                } else {
+                    " · source unavailable"
+                };
+                markdown.push_str(&format!(
+                    "- [{}] {}{}{} — {}\n",
+                    citation.source_id,
+                    citation.filename,
+                    page,
+                    availability,
+                    citation.excerpt.replace('\n', " ")
+                ));
+            }
+            if message.status != "complete" && message.role == "assistant" {
+                markdown.push_str(&format!("_Status: {}_\n", message.status));
+            }
+            markdown.push('\n');
+        }
+        if markdown.len() > MAX_BACKUP_MANIFEST_BYTES as usize {
+            return Err("conversation export exceeds the 64 MiB limit".to_owned());
+        }
+        Ok(markdown)
+    })
+    .await
+    .map_err(|_| "conversation export worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub fn write_export_file(path: String, contents: String, extension: String) -> Result<(), String> {
+    if !matches!(extension.as_str(), "md" | "json") {
+        return Err("export file extension is invalid".to_owned());
+    }
+    if contents.len() > MAX_BACKUP_MANIFEST_BYTES as usize {
+        return Err("export exceeds the 64 MiB limit".to_owned());
+    }
+    let path = PathBuf::from(path);
+    if path.extension().and_then(|value| value.to_str()) != Some(extension.as_str()) {
+        return Err("export file must use the selected extension".to_owned());
+    }
+    write_user_selected_file(&path, contents.as_bytes())
+}
+
+#[tauri::command]
+pub async fn backup_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    let database_path = state.database_path.clone();
+    let path = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || {
+        create_workspace_backup(&database_path, &workspace_id, &path)
+    })
+    .await
+    .map_err(|_| "workspace backup worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn restore_workspace(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    name: String,
+    path: String,
+) -> Result<WorkspaceSummary, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    let data_dir = state.data_dir.clone();
+    let database_path = state.database_path.clone();
+    let settings = settings_lock(&state)?.clone();
+    let embedding_model = settings.embedding_kind()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        restore_workspace_backup(
+            &data_dir,
+            &database_path,
+            &PathBuf::from(path),
+            &workspace_id,
+            &name,
+            embedding_model,
+        )
+    })
+    .await
+    .map_err(|_| "workspace restore worker failed".to_owned())?
+}
+
+#[tauri::command]
 pub async fn preview_document(
     state: State<'_, AppState>,
     document_id: String,
@@ -347,15 +889,47 @@ pub async fn preview_document(
 }
 
 #[tauri::command]
+pub async fn preview_workspace_document(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    document_id: String,
+) -> Result<Vec<DocumentPreviewChunk>, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_document_id(&document_id)?;
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(database_path)
+            .and_then(|store| store.preview_document_in_workspace(&workspace_id, &document_id, 32))
+            .map_err(|error| error.to_string())
+            .map(|chunks| {
+                chunks
+                    .into_iter()
+                    .map(|chunk| DocumentPreviewChunk {
+                        chunk_id: chunk.chunk_id,
+                        page_number: chunk.page_number,
+                        section_title: chunk.section_title,
+                        text: chunk.text,
+                    })
+                    .collect()
+            })
+    })
+    .await
+    .map_err(|_| "document preview worker failed".to_owned())?
+}
+
+#[tauri::command]
 pub async fn index_documents(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
+    workspace_id: String,
     paths: Vec<PathBuf>,
+    reindex: bool,
 ) -> Result<Vec<IndexFileResult>, String> {
     if !valid_generation_id(&request_id) {
         return Err("indexing request ID is invalid".to_owned());
     }
+    validate_entity_id(&workspace_id, "workspace")?;
     if paths.is_empty() || paths.len() > MAX_FILES_PER_IMPORT {
         return Err("select between 1 and 100 documents".to_owned());
     }
@@ -363,84 +937,83 @@ pub async fn index_documents(
     let embedding_model = settings.embedding_kind()?;
     let data_dir = state.data_dir.clone();
     let database_path = state.database_path.clone();
-    let total = paths.len();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut provider = FastEmbedProvider::open(
+        index_documents_blocking(IndexDocumentsJob {
+            app: &app,
+            data_dir: &data_dir,
+            database_path: &database_path,
             embedding_model,
-            &data_dir.join("models"),
-            IndexingOptions::default().batch_size,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
-        let mut results = Vec::with_capacity(total);
-
-        for (index, path) in paths.into_iter().enumerate() {
-            let filename = file_name(&path)?;
-            emit_index_progress(
-                &app,
-                IndexProgress {
-                    request_id: request_id.clone(),
-                    filename: filename.clone(),
-                    completed: index,
-                    total,
-                    status: IndexStatus::Indexing,
-                    error: None,
-                },
-            )?;
-
-            let indexed = validate_document_path(&path)
-                .and_then(|()| {
-                    ingest_file(&path, &IngestionConfig::default()).map_err(|e| e.to_string())
-                })
-                .and_then(|document| {
-                    let document_id = document.metadata.id.to_string();
-                    store
-                        .index_document(&document, &mut provider, IndexingOptions::default())
-                        .map(|outcome| (document_id, outcome))
-                        .map_err(|error| error.to_string())
-                });
-            let result = match indexed {
-                Ok((document_id, outcome)) => {
-                    let (status, chunks) = match outcome {
-                        IndexOutcome::Indexed { chunks } => (IndexStatus::Indexed, chunks),
-                        IndexOutcome::AlreadyIndexed { chunks } => {
-                            (IndexStatus::AlreadyIndexed, chunks)
-                        }
-                        IndexOutcome::Reindexed { chunks } => (IndexStatus::Reindexed, chunks),
-                    };
-                    IndexFileResult {
-                        filename: filename.clone(),
-                        document_id: Some(document_id),
-                        chunks,
-                        status,
-                        error: None,
-                    }
-                }
-                Err(error) => IndexFileResult {
-                    filename: filename.clone(),
-                    document_id: None,
-                    chunks: 0,
-                    status: IndexStatus::Failed,
-                    error: Some(error),
-                },
-            };
-            emit_index_progress(
-                &app,
-                IndexProgress {
-                    request_id: request_id.clone(),
-                    filename: filename.clone(),
-                    completed: index + 1,
-                    total,
-                    status: result.status,
-                    error: result.error.clone(),
-                },
-            )?;
-            results.push(result);
-        }
-        Ok(results)
+            workspace_id: &workspace_id,
+            request_id: &request_id,
+            paths,
+            reindex,
+        })
     })
     .await
     .map_err(|_| "document indexing worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn reindex_workspace_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: String,
+    document_id: String,
+) -> Result<IndexFileResult, String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_document_id(&document_id)?;
+    let settings = settings_lock(&state)?.clone();
+    let embedding_model = settings.embedding_kind()?;
+    let data_dir = state.data_dir.clone();
+    let database_path = state.database_path.clone();
+    let request_id = uuid_like_generation_id();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = Store::open(&database_path).map_err(|error| error.to_string())?;
+        let document = store
+            .workspace_document(&workspace_id, &document_id)
+            .map_err(|error| error.to_string())?;
+        let source_path = document.source_path.as_deref().ok_or_else(|| {
+            "original file location is unavailable; import the file again".to_owned()
+        })?;
+        let path = PathBuf::from(source_path);
+        index_documents_blocking(IndexDocumentsJob {
+            app: &app,
+            data_dir: &data_dir,
+            database_path: &database_path,
+            embedding_model,
+            workspace_id: &workspace_id,
+            request_id: &request_id,
+            paths: vec![path],
+            reindex: true,
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "document reindexing returned no result".to_owned())
+    })
+    .await
+    .map_err(|_| "document reindexing worker failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn open_original_document(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    document_id: String,
+) -> Result<(), String> {
+    validate_entity_id(&workspace_id, "workspace")?;
+    validate_document_id(&document_id)?;
+    let store = Store::open(&state.database_path).map_err(|error| error.to_string())?;
+    let document = store
+        .workspace_document(&workspace_id, &document_id)
+        .map_err(|error| error.to_string())?;
+    let path = document
+        .source_path
+        .as_deref()
+        .ok_or_else(|| "original file location is unavailable; import the file again".to_owned())?;
+    validate_document_path(Path::new(path))?;
+    let canonical = fs::canonicalize(path)
+        .map_err(|_| "original file could not be located; it may have moved".to_owned())?;
+    open_with_system_handler(&canonical)
 }
 
 #[tauri::command]
@@ -863,7 +1436,7 @@ pub struct ProviderStatus {
 }
 
 #[tauri::command]
-pub fn start_chat(
+pub async fn start_chat(
     app: AppHandle,
     state: State<'_, AppState>,
     request: ChatRequest,
@@ -883,33 +1456,73 @@ pub fn start_chat(
     )?;
     let generation_id = request.generation_id.clone();
     let cancellation = cancellation_token();
+    let jobs = std::sync::Arc::clone(&state.jobs);
     {
-        let mut jobs = state
-            .jobs
+        let mut active = jobs
             .lock()
             .map_err(|_| "generation state is unavailable".to_owned())?;
-        if jobs.contains_key(&generation_id) {
+        if active.contains_key(&generation_id) {
             return Err("generation ID is already active".to_owned());
         }
-        jobs.insert(generation_id.clone(), cancellation.clone());
+        active.insert(generation_id.clone(), cancellation.clone());
     }
 
     let data_dir = state.data_dir.clone();
     let database_path = state.database_path.clone();
-    let jobs = std::sync::Arc::clone(&state.jobs);
+    let storage_path = database_path.clone();
+    let storage_request = request.clone();
+    let history = tauri::async_runtime::spawn_blocking(move || {
+        let mut store = Store::open(storage_path).map_err(|error| error.to_string())?;
+        store
+            .prepare_conversation_turn(
+                &storage_request.workspace_id,
+                &storage_request.conversation_id,
+                &storage_request.user_message_id,
+                &storage_request.assistant_message_id,
+                &storage_request.question,
+                storage_request.edit_message_id.as_deref(),
+            )
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    let history = match history {
+        Ok(history) => history,
+        Err(_) => {
+            if let Ok(mut active) = jobs.lock() {
+                active.remove(&generation_id);
+            }
+            return Err("conversation persistence worker failed".to_owned());
+        }
+    };
+    let history = match history {
+        Ok(history) => history
+            .into_iter()
+            .map(|turn: ConversationHistory| ChatTurn {
+                question: turn.question,
+                answer: turn.answer,
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            if let Ok(mut active) = jobs.lock() {
+                active.remove(&generation_id);
+            }
+            return Err(error);
+        }
+    };
     let app_handle = app.clone();
     let worker_generation_id = generation_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cancellation_observer = cancellation.clone();
-        let outcome = run_chat(
-            &app_handle,
-            &data_dir,
-            &database_path,
+        let outcome = run_chat(ChatGenerationJob {
+            app: &app_handle,
+            data_dir: &data_dir,
+            database_path: &database_path,
             settings,
             request,
+            history,
             provider,
             cancellation,
-        );
+        });
         if let Err(error) = outcome {
             let event = if cancellation_observer.is_cancelled() {
                 ChatEvent {
@@ -1211,6 +1824,839 @@ fn create_provider(settings: &DesktopSettings) -> Result<Box<dyn LlmProvider>, S
     .map_err(|error| error.to_string())
 }
 
+fn conversation_message_payloads(
+    store: &Store,
+    workspace_id: &str,
+    conversation_id: &str,
+) -> Result<Vec<ConversationMessage>, String> {
+    store
+        .conversation_messages(workspace_id, conversation_id)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|message| {
+            let mut citations: Vec<CitationPayload> = serde_json::from_str(&message.citations_json)
+                .map_err(|_| "stored conversation citations are invalid".to_owned())?;
+            for citation in &mut citations {
+                citation.source_available = store
+                    .workspace_has_document(workspace_id, &citation.document_id)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(ConversationMessage {
+                id: message.id,
+                conversation_id: message.conversation_id,
+                position: message.position,
+                role: message.role,
+                content: message.content,
+                status: message.status,
+                citations,
+                insufficient_evidence: message.insufficient_evidence,
+                error: message.error,
+                created_at: message.created_at,
+            })
+        })
+        .collect()
+}
+
+fn create_workspace_backup(
+    database_path: &Path,
+    workspace_id: &str,
+    destination: &Path,
+) -> Result<(), String> {
+    let store = Store::open(database_path).map_err(|error| error.to_string())?;
+    let workspace = store
+        .workspace(workspace_id)
+        .map_err(|error| error.to_string())?;
+    let mut manifest = WorkspaceBackupManifest {
+        format_version: 1,
+        workspace_name: workspace.name,
+        documents: Vec::new(),
+        conversations: Vec::new(),
+    };
+    let mut total_uncompressed = 0_u64;
+    loop {
+        let page = store
+            .list_documents_in_workspace(
+                workspace_id,
+                DocumentListOptions {
+                    query: None,
+                    file_type: None,
+                    sort_by: "filename",
+                    descending: false,
+                    limit: 500,
+                    offset: manifest.documents.len(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        if page.is_empty() {
+            break;
+        }
+        for document in page {
+            if manifest.documents.len() == MAX_BACKUP_DOCUMENTS {
+                return Err("workspace has too many documents to back up".to_owned());
+            }
+            let source = document
+                .source_path
+                .as_deref()
+                .ok_or_else(|| format!("source file is unavailable: {}", document.filename))?;
+            let source = PathBuf::from(source);
+            validate_document_path(&source)?;
+            let source = fs::canonicalize(source)
+                .map_err(|_| format!("source file is unavailable: {}", document.filename))?;
+            let metadata = fs::metadata(&source)
+                .map_err(|_| format!("source file is unavailable: {}", document.filename))?;
+            let extension = validated_document_extension(&document.filename)?.to_owned();
+            let digest = hash_file(&source)?;
+            if document.document_id != format!("sha256:{digest}")
+                || document.file_hash != format!("sha256:{digest}")
+                || metadata.len() != document.file_size
+            {
+                return Err(format!(
+                    "source file changed since indexing: {}",
+                    document.filename
+                ));
+            }
+            total_uncompressed = total_uncompressed
+                .checked_add(metadata.len())
+                .ok_or_else(|| "workspace backup size overflowed".to_owned())?;
+            if total_uncompressed > MAX_BACKUP_BYTES {
+                return Err("workspace backup exceeds the 512 MiB limit".to_owned());
+            }
+            manifest.documents.push(BackupDocument {
+                document_id: document.document_id,
+                filename: document.filename,
+                file_type: document.file_type,
+                file_hash: digest.clone(),
+                file_size: metadata.len(),
+                archive_path: format!("documents/{digest}.{extension}"),
+            });
+        }
+        if !manifest.documents.len().is_multiple_of(500) {
+            break;
+        }
+    }
+
+    let mut offset = 0;
+    let mut message_count = 0;
+    loop {
+        let page = store
+            .list_conversations(workspace_id, None, 100, offset)
+            .map_err(|error| error.to_string())?;
+        if page.is_empty() {
+            break;
+        }
+        offset += page.len();
+        for conversation in page {
+            if manifest.conversations.len() == MAX_BACKUP_CONVERSATIONS {
+                return Err("workspace has too many conversations to back up".to_owned());
+            }
+            let messages = conversation_message_payloads(&store, workspace_id, &conversation.id)?;
+            message_count += messages.len();
+            if message_count > MAX_BACKUP_MESSAGES {
+                return Err("workspace has too many messages to back up".to_owned());
+            }
+            manifest.conversations.push(BackupConversation {
+                id: conversation.id,
+                title: conversation.title,
+                created_at: conversation.created_at,
+                updated_at: conversation.updated_at,
+                messages,
+            });
+        }
+    }
+
+    let (target, temporary) = prepare_export_paths(destination, "zip")?;
+    let mut created_temporary = false;
+    let result = (|| {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| "workspace backup could not create a temporary file".to_owned())?;
+        created_temporary = true;
+        let mut archive = ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o600);
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|_| "workspace backup manifest could not be encoded".to_owned())?;
+        if manifest_bytes.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
+            return Err("workspace backup manifest exceeds the 64 MiB limit".to_owned());
+        }
+        archive
+            .start_file("workspace.json", options)
+            .map_err(|_| "workspace backup archive could not be created".to_owned())?;
+        archive
+            .write_all(&manifest_bytes)
+            .map_err(|_| "workspace backup manifest could not be written".to_owned())?;
+        for document in &manifest.documents {
+            let source = store
+                .workspace_document(workspace_id, &document.document_id)
+                .map_err(|error| error.to_string())?
+                .source_path
+                .ok_or_else(|| format!("source file is unavailable: {}", document.filename))?;
+            let mut file = fs::File::open(&source)
+                .map_err(|_| format!("source file is unavailable: {}", document.filename))?;
+            archive
+                .start_file(&document.archive_path, options)
+                .map_err(|_| "workspace backup archive could not add a document".to_owned())?;
+            let mut hasher = Sha256::new();
+            let mut copied = 0_u64;
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let count = file
+                    .read(&mut buffer)
+                    .map_err(|_| format!("source file could not be read: {}", document.filename))?;
+                if count == 0 {
+                    break;
+                }
+                copied += count as u64;
+                if copied > document.file_size || copied > MAX_DOCUMENT_BYTES {
+                    return Err(format!(
+                        "source file changed during backup: {}",
+                        document.filename
+                    ));
+                }
+                hasher.update(&buffer[..count]);
+                archive
+                    .write_all(&buffer[..count])
+                    .map_err(|_| "workspace backup document could not be written".to_owned())?;
+            }
+            if copied != document.file_size
+                || format!("{:x}", hasher.finalize()) != document.file_hash
+            {
+                return Err(format!(
+                    "source file changed during backup: {}",
+                    document.filename
+                ));
+            }
+        }
+        let file = archive
+            .finish()
+            .map_err(|_| "workspace backup archive could not be finalized".to_owned())?;
+        let archive_size = file
+            .metadata()
+            .map_err(|_| "workspace backup size could not be checked".to_owned())?
+            .len();
+        if archive_size > MAX_BACKUP_BYTES {
+            return Err("workspace backup exceeds the 512 MiB limit".to_owned());
+        }
+        file.sync_all()
+            .map_err(|_| "workspace backup could not be synchronized".to_owned())?;
+        fs::rename(&temporary, &target)
+            .map_err(|_| "workspace backup could not be saved to the selected path".to_owned())?;
+        Ok(())
+    })();
+    if result.is_err() && created_temporary {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn restore_workspace_backup(
+    data_dir: &Path,
+    database_path: &Path,
+    archive_path: &Path,
+    workspace_id: &str,
+    workspace_name: &str,
+    embedding_model: LocalEmbeddingModel,
+) -> Result<WorkspaceSummary, String> {
+    let manifest = validate_workspace_backup(archive_path)?;
+    restore_workspace_backup_with_provider(
+        data_dir,
+        database_path,
+        archive_path,
+        workspace_id,
+        workspace_name,
+        manifest.clone(),
+        || {
+            if manifest.documents.is_empty() {
+                return Ok(None);
+            }
+            let model_dir = data_dir.join("models");
+            let downloaded =
+                model_is_downloaded(embedding_model, &model_dir).map_err(|e| e.to_string())?;
+            let integrity =
+                verify_model_integrity(embedding_model, &model_dir).map_err(|e| e.to_string())?;
+            if !downloaded || !integrity {
+                return Err(format!(
+                    "embedding model {} is missing or failed its integrity check; download and verify it before restoring documents",
+                    embedding_model.id()
+                ));
+            }
+            FastEmbedProvider::open(
+                embedding_model,
+                &model_dir,
+                IndexingOptions::default().batch_size,
+            )
+            .map(|provider| Some(Box::new(provider) as Box<dyn EmbeddingProvider>))
+            .map_err(|error| error.to_string())
+        },
+    )
+}
+
+fn restore_workspace_backup_with_provider(
+    data_dir: &Path,
+    database_path: &Path,
+    archive_path: &Path,
+    workspace_id: &str,
+    workspace_name: &str,
+    manifest: WorkspaceBackupManifest,
+    create_provider: impl FnOnce() -> Result<Option<Box<dyn EmbeddingProvider>>, String>,
+) -> Result<WorkspaceSummary, String> {
+    let mut archive = ZipArchive::new(
+        fs::File::open(archive_path)
+            .map_err(|_| "workspace backup could not be opened".to_owned())?,
+    )
+    .map_err(|_| "workspace backup archive is invalid".to_owned())?;
+    let workspace_root = data_dir.join("workspace-files");
+    fs::create_dir_all(&workspace_root)
+        .map_err(|_| "workspace document storage could not be created".to_owned())?;
+    let managed_directory = workspace_root.join(workspace_id);
+    let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
+    store
+        .create_workspace(workspace_id, workspace_name)
+        .map_err(|error| error.to_string())?;
+    if fs::create_dir(&managed_directory).is_err() {
+        store
+            .discard_workspace_after_failed_restore(workspace_id)
+            .map_err(|error| {
+                format!("workspace storage creation failed and database cleanup failed: {error}")
+            })?;
+        return Err("workspace document storage already exists or is inaccessible".to_owned());
+    }
+    let restore_result = (|| {
+        let mut provider = create_provider()?;
+        let ingestion_config = IngestionConfig::default();
+        for document in &manifest.documents {
+            let entry = archive
+                .by_name(&document.archive_path)
+                .map_err(|_| format!("backup is missing {}", document.filename))?;
+            let mut bytes = Vec::with_capacity(document.file_size as usize);
+            entry
+                .take(document.file_size.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|_| format!("backup document could not be read: {}", document.filename))?;
+            if bytes.len() as u64 != document.file_size
+                || format!("{:x}", Sha256::digest(&bytes)) != document.file_hash
+            {
+                return Err(format!(
+                    "backup document integrity failed: {}",
+                    document.filename
+                ));
+            }
+            let managed_path = managed_directory.join(format!(
+                "{}.{}",
+                document.file_hash,
+                validated_document_extension(&document.filename)?
+            ));
+            write_managed_document(&managed_path, &bytes)?;
+            let ingested = ingest_bytes(&document.filename, &bytes, &ingestion_config)
+                .map_err(|error| format!("{}: {error}", document.filename))?;
+            let provider = provider
+                .as_deref_mut()
+                .ok_or_else(|| "embedding provider was not initialized".to_owned())?;
+            store
+                .index_document_in_workspace(
+                    &ingested,
+                    provider,
+                    IndexingOptions::default(),
+                    workspace_id,
+                    managed_path.to_str(),
+                    bytes.len() as u64,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for conversation in &manifest.conversations {
+            let messages = conversation
+                .messages
+                .iter()
+                .map(|message| {
+                    Ok(rust_rag_retrieval::StoredMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        conversation_id: String::new(),
+                        position: message.position,
+                        role: message.role.clone(),
+                        content: message.content.clone(),
+                        status: message.status.clone(),
+                        citations_json: serde_json::to_string(&message.citations).map_err(
+                            |_| "conversation citations could not be encoded".to_owned(),
+                        )?,
+                        insufficient_evidence: message.insufficient_evidence,
+                        error: message.error.clone(),
+                        created_at: message.created_at.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            store
+                .restore_conversation(
+                    &uuid::Uuid::new_v4().to_string(),
+                    workspace_id,
+                    &conversation.title,
+                    &conversation.created_at,
+                    &conversation.updated_at,
+                    &messages,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let workspace = store
+            .workspace(workspace_id)
+            .map_err(|error| error.to_string())?;
+        Ok(WorkspaceSummary {
+            id: workspace.id,
+            name: workspace.name,
+            created_at: workspace.created_at,
+        })
+    })();
+    match restore_result {
+        Ok(workspace) => Ok(workspace),
+        Err(restore_error) => {
+            store
+                .discard_workspace_after_failed_restore(workspace_id)
+                .map_err(|error| {
+                    format!("{restore_error}; workspace database cleanup failed: {error}")
+                })?;
+            fs::remove_dir_all(&managed_directory)
+                .map_err(|_| format!("{restore_error}; workspace file cleanup failed"))?;
+            Err(restore_error)
+        }
+    }
+}
+
+fn validate_workspace_backup(path: &Path) -> Result<WorkspaceBackupManifest, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "workspace backup file could not be read".to_owned())?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_BACKUP_BYTES {
+        return Err("workspace backup must be a regular file no larger than 512 MiB".to_owned());
+    }
+    let file =
+        fs::File::open(path).map_err(|_| "workspace backup file could not be read".to_owned())?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|_| "workspace backup archive is invalid".to_owned())?;
+    if archive.len() > MAX_BACKUP_DOCUMENTS + 1 {
+        return Err("workspace backup contains too many entries".to_owned());
+    }
+    let mut manifest_bytes = Vec::new();
+    {
+        let entry = archive
+            .by_name("workspace.json")
+            .map_err(|_| "workspace backup manifest is missing".to_owned())?;
+        if entry.size() > MAX_BACKUP_MANIFEST_BYTES {
+            return Err("workspace backup manifest exceeds the 64 MiB limit".to_owned());
+        }
+        entry
+            .take(MAX_BACKUP_MANIFEST_BYTES.saturating_add(1))
+            .read_to_end(&mut manifest_bytes)
+            .map_err(|_| "workspace backup manifest could not be read".to_owned())?;
+    }
+    if manifest_bytes.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
+        return Err("workspace backup manifest exceeds the 64 MiB limit".to_owned());
+    }
+    let manifest: WorkspaceBackupManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| "workspace backup manifest is invalid".to_owned())?;
+    validate_backup_manifest(&manifest)?;
+
+    let expected_entries: std::collections::HashSet<&str> = manifest
+        .documents
+        .iter()
+        .map(|document| document.archive_path.as_str())
+        .chain(std::iter::once("workspace.json"))
+        .collect();
+    if archive.len() != expected_entries.len() {
+        return Err("workspace backup contains unexpected or duplicate archive entries".to_owned());
+    }
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| "workspace backup contains an invalid entry".to_owned())?;
+        if entry.is_dir() || !expected_entries.contains(entry.name()) {
+            return Err("workspace backup contains an unsafe archive path".to_owned());
+        }
+    }
+    let mut total_uncompressed = manifest_bytes.len() as u64;
+    for document in &manifest.documents {
+        total_uncompressed = total_uncompressed
+            .checked_add(document.file_size)
+            .ok_or_else(|| "workspace backup size overflowed".to_owned())?;
+        if total_uncompressed > MAX_BACKUP_BYTES {
+            return Err("workspace backup expands beyond the 512 MiB limit".to_owned());
+        }
+        let mut entry = archive
+            .by_name(&document.archive_path)
+            .map_err(|_| format!("backup is missing {}", document.filename))?;
+        if entry.size() != document.file_size || entry.size() > MAX_DOCUMENT_BYTES {
+            return Err(format!(
+                "backup document size is invalid: {}",
+                document.filename
+            ));
+        }
+        let mut hasher = Sha256::new();
+        let mut copied = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = entry
+                .read(&mut buffer)
+                .map_err(|_| format!("backup document could not be read: {}", document.filename))?;
+            if count == 0 {
+                break;
+            }
+            copied += count as u64;
+            hasher.update(&buffer[..count]);
+        }
+        if copied != document.file_size || format!("{:x}", hasher.finalize()) != document.file_hash
+        {
+            return Err(format!(
+                "backup document integrity failed: {}",
+                document.filename
+            ));
+        }
+    }
+    Ok(manifest)
+}
+
+fn validate_backup_manifest(manifest: &WorkspaceBackupManifest) -> Result<(), String> {
+    if manifest.format_version != 1
+        || manifest.workspace_name.trim().is_empty()
+        || manifest.workspace_name.chars().count() > 80
+        || manifest.documents.len() > MAX_BACKUP_DOCUMENTS
+        || manifest.conversations.len() > MAX_BACKUP_CONVERSATIONS
+    {
+        return Err("workspace backup manifest metadata is invalid".to_owned());
+    }
+    let mut document_ids = std::collections::HashSet::new();
+    let mut archive_paths = std::collections::HashSet::new();
+    for document in &manifest.documents {
+        let extension = validated_document_extension(&document.filename)?;
+        let expected_hash = document
+            .file_hash
+            .strip_prefix("sha256:")
+            .unwrap_or(document.file_hash.as_str());
+        let file_type = document.file_type.to_ascii_lowercase();
+        if document.file_size == 0
+            || document.file_size > MAX_DOCUMENT_BYTES
+            || expected_hash.len() != 64
+            || !expected_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || document.document_id != format!("sha256:{}", expected_hash.to_ascii_lowercase())
+            || document.file_hash != expected_hash.to_ascii_lowercase()
+            || document.archive_path
+                != format!(
+                    "documents/{}.{}",
+                    expected_hash.to_ascii_lowercase(),
+                    extension
+                )
+            || !document_ids.insert(document.document_id.as_str())
+            || !archive_paths.insert(document.archive_path.as_str())
+            || !matches!(
+                (file_type.as_str(), extension),
+                ("pdf", "pdf")
+                    | ("docx", "docx")
+                    | ("txt", "txt")
+                    | ("markdown", "md" | "markdown")
+            )
+        {
+            return Err("workspace backup contains invalid document metadata".to_owned());
+        }
+    }
+    let mut conversation_ids = std::collections::HashSet::new();
+    let mut message_ids = std::collections::HashSet::new();
+    let mut message_count = 0;
+    for conversation in &manifest.conversations {
+        validate_entity_id(&conversation.id, "conversation")?;
+        if conversation.title.trim().is_empty()
+            || conversation.title.chars().count() > 80
+            || conversation.created_at.is_empty()
+            || conversation.created_at.len() > 64
+            || conversation.updated_at.is_empty()
+            || conversation.updated_at.len() > 64
+            || !conversation_ids.insert(conversation.id.as_str())
+        {
+            return Err("workspace backup contains invalid conversation metadata".to_owned());
+        }
+        let mut previous_position = None;
+        for message in &conversation.messages {
+            message_count += 1;
+            if message_count > MAX_BACKUP_MESSAGES
+                || !valid_generation_id(&message.id)
+                || !message_ids.insert(message.id.as_str())
+                || message.conversation_id != conversation.id
+                || !matches!(message.role.as_str(), "user" | "assistant")
+                || !matches!(
+                    message.status.as_str(),
+                    "complete" | "cancelled" | "error" | "interrupted" | "streaming"
+                )
+                || message.content.chars().count() > 1_000_000
+                || message
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.len() > 16_000)
+                || message.created_at.is_empty()
+                || message.created_at.len() > 64
+                || previous_position.is_some_and(|previous| message.position <= previous)
+                || message.citations.len() > 1_000
+            {
+                return Err("workspace backup contains an invalid conversation message".to_owned());
+            }
+            previous_position = Some(message.position);
+            for citation in &message.citations {
+                if citation.document_id.len() > 128
+                    || citation.chunk_id.len() > 128
+                    || citation.source_id.len() > 128
+                    || citation.filename.len() > 512
+                    || citation.excerpt.chars().count() > 100_000
+                {
+                    return Err("workspace backup contains an invalid citation".to_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validated_document_extension(filename: &str) -> Result<&str, String> {
+    if filename.is_empty()
+        || filename.len() > 512
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.chars().any(char::is_control)
+    {
+        return Err("workspace backup contains an unsafe filename".to_owned());
+    }
+    match Path::new(filename)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => Ok("pdf"),
+        Some("docx") => Ok("docx"),
+        Some("txt") => Ok("txt"),
+        Some("md") => Ok("md"),
+        Some("markdown") => Ok("markdown"),
+        _ => Err("workspace backup contains an unsupported document format".to_owned()),
+    }
+}
+
+fn prepare_export_paths(destination: &Path, extension: &str) -> Result<(PathBuf, PathBuf), String> {
+    if !destination.is_absolute()
+        || destination.as_os_str().len() > 4_096
+        || destination.extension().and_then(|value| value.to_str()) != Some(extension)
+    {
+        return Err("selected export path is invalid".to_owned());
+    }
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| "selected export directory is invalid".to_owned())?;
+    let parent = fs::canonicalize(parent)
+        .map_err(|_| "selected export directory does not exist".to_owned())?;
+    let filename = destination
+        .file_name()
+        .ok_or_else(|| "selected export filename is invalid".to_owned())?;
+    let target = parent.join(filename);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => return Err("the selected export file already exists".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("selected export path could not be checked".to_owned()),
+    }
+    let nonce = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".rust-rag-{}-{nonce}.tmp", std::process::id()));
+    Ok((target, temporary))
+}
+
+fn write_user_selected_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "selected export path is invalid".to_owned())?;
+    let (target, temporary) = prepare_export_paths(path, extension)?;
+    let mut created_temporary = false;
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| "export file could not be created".to_owned())?;
+        created_temporary = true;
+        file.write_all(contents)
+            .map_err(|_| "export contents could not be written".to_owned())?;
+        file.sync_all()
+            .map_err(|_| "export file could not be synchronized".to_owned())?;
+        fs::rename(&temporary, &target).map_err(|_| "export file could not be saved".to_owned())
+    })();
+    if result.is_err() && created_temporary {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn write_managed_document(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| "restored document file could not be created".to_owned())?;
+    file.write_all(contents)
+        .map_err(|_| "restored document could not be written".to_owned())?;
+    file.sync_all()
+        .map_err(|_| "restored document could not be synchronized".to_owned())
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|_| "source file could not be read".to_owned())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| "source file could not be read".to_owned())?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+struct IndexDocumentsJob<'a> {
+    app: &'a AppHandle,
+    data_dir: &'a Path,
+    database_path: &'a Path,
+    embedding_model: LocalEmbeddingModel,
+    workspace_id: &'a str,
+    request_id: &'a str,
+    paths: Vec<PathBuf>,
+    reindex: bool,
+}
+
+fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileResult>, String> {
+    let IndexDocumentsJob {
+        app,
+        data_dir,
+        database_path,
+        embedding_model,
+        workspace_id,
+        request_id,
+        paths,
+        reindex,
+    } = job;
+    let total = paths.len();
+    let mut provider = FastEmbedProvider::open(
+        embedding_model,
+        &data_dir.join("models"),
+        IndexingOptions::default().batch_size,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
+    let mut results = Vec::with_capacity(total);
+
+    for (index, path) in paths.into_iter().enumerate() {
+        let filename = file_name(&path)?;
+        emit_index_progress(
+            app,
+            IndexProgress {
+                request_id: request_id.to_owned(),
+                filename: filename.clone(),
+                completed: index,
+                total,
+                status: IndexStatus::Indexing,
+                error: None,
+            },
+        )?;
+
+        let indexed = validate_document_path(&path).and_then(|()| {
+            let canonical = fs::canonicalize(&path)
+                .map_err(|_| "selected document could not be located".to_owned())?;
+            let metadata = fs::metadata(&canonical)
+                .map_err(|_| "selected document metadata could not be read".to_owned())?;
+            let source_path = canonical
+                .to_str()
+                .ok_or_else(|| "selected document path is not valid Unicode".to_owned())?;
+            let document =
+                ingest_file(&canonical, &IngestionConfig::default()).map_err(|e| e.to_string())?;
+            let document_id = document.metadata.id.to_string();
+            let outcome = store
+                .index_document_in_workspace(
+                    &document,
+                    &mut provider,
+                    IndexingOptions {
+                        reindex,
+                        ..IndexingOptions::default()
+                    },
+                    workspace_id,
+                    Some(source_path),
+                    metadata.len(),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((document_id, outcome))
+        });
+        let result = match indexed {
+            Ok((document_id, outcome)) => {
+                let (status, chunks) = match outcome {
+                    IndexOutcome::Indexed { chunks } => (IndexStatus::Indexed, chunks),
+                    IndexOutcome::AlreadyIndexed { chunks } => {
+                        (IndexStatus::AlreadyIndexed, chunks)
+                    }
+                    IndexOutcome::Reindexed { chunks } => (IndexStatus::Reindexed, chunks),
+                };
+                IndexFileResult {
+                    filename: filename.clone(),
+                    document_id: Some(document_id),
+                    chunks,
+                    status,
+                    error: None,
+                }
+            }
+            Err(error) => IndexFileResult {
+                filename: filename.clone(),
+                document_id: None,
+                chunks: 0,
+                status: IndexStatus::Failed,
+                error: Some(error),
+            },
+        };
+        emit_index_progress(
+            app,
+            IndexProgress {
+                request_id: request_id.to_owned(),
+                filename: filename.clone(),
+                completed: index + 1,
+                total,
+                status: result.status,
+                error: result.error.clone(),
+            },
+        )?;
+        results.push(result);
+    }
+    Ok(results)
+}
+
+fn uuid_like_generation_id() -> String {
+    format!(
+        "request-{}-{}",
+        std::process::id(),
+        NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn open_with_system_handler(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = Command::new("explorer.exe");
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    return Err("opening original files is not supported on this platform".to_owned());
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    command
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "the system could not open the original document".to_owned())
+}
+
 fn credential_status(provider: ProviderKind) -> (bool, Option<String>) {
     if provider.is_local() {
         return (false, None);
@@ -1221,15 +2667,28 @@ fn credential_status(provider: ProviderKind) -> (bool, Option<String>) {
     }
 }
 
-fn run_chat(
-    app: &AppHandle,
-    data_dir: &Path,
-    database_path: &Path,
+struct ChatGenerationJob<'a> {
+    app: &'a AppHandle,
+    data_dir: &'a Path,
+    database_path: &'a Path,
     settings: DesktopSettings,
     request: ChatRequest,
+    history: Vec<ChatTurn>,
     provider: Box<dyn LlmProvider>,
     cancellation: rust_rag_providers::CancellationToken,
-) -> Result<(), String> {
+}
+
+fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
+    let ChatGenerationJob {
+        app,
+        data_dir,
+        database_path,
+        settings,
+        request,
+        history,
+        provider,
+        cancellation,
+    } = job;
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1242,10 +2701,14 @@ fn run_chat(
             IndexingOptions::default().batch_size,
         )
         .map_err(|error| error.to_string())?;
-        let store = Store::open(database_path).map_err(|error| error.to_string())?;
+        let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
         let options = RagOptions {
             retrieval: SearchOptions {
                 top_k: settings.top_k,
+                filter: rust_rag_retrieval::SearchFilter {
+                    workspace_id: Some(request.workspace_id.clone()),
+                    ..rust_rag_retrieval::SearchFilter::default()
+                },
                 ..SearchOptions::default()
             },
             context_token_budget: settings.context_token_budget,
@@ -1255,39 +2718,104 @@ fn run_chat(
                 temperature: settings.temperature,
             },
         };
-        let mut stream = answer_stream(
+        let mut stream = match answer_stream(
             &store,
             &mut embedding_provider,
             provider.as_ref(),
             &request.question,
-            &request.history,
+            &history,
             &options,
-            cancellation,
+            cancellation.clone(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                let cancelled = cancellation.is_cancelled();
+                let error_text = error.to_string();
+                store
+                    .update_assistant_message(
+                        &request.assistant_message_id,
+                        "",
+                        if cancelled { "cancelled" } else { "error" },
+                        "[]",
+                        false,
+                        (!cancelled).then_some(error_text.as_str()),
+                    )
+                    .map_err(|persist_error| persist_error.to_string())?;
+                return Err(error_text);
+            }
+        };
+        let mut partial_answer = String::new();
         while let Some(event) = stream.next().await {
-            match event.map_err(|error| error.to_string())? {
-                AnswerEvent::Text(text) => emit_chat(
-                    app,
-                    ChatEvent {
-                        generation_id: request.generation_id.clone(),
-                        kind: "text",
-                        text: Some(text),
-                        answer: None,
-                        error: None,
-                    },
-                )?,
-                AnswerEvent::Completed(answer) => emit_chat(
-                    app,
-                    ChatEvent {
-                        generation_id: request.generation_id.clone(),
-                        kind: "completed",
-                        text: None,
-                        answer: Some(answer.into()),
-                        error: None,
-                    },
-                )?,
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    let cancelled = cancellation.is_cancelled();
+                    let error_text = error.to_string();
+                    store
+                        .update_assistant_message(
+                            &request.assistant_message_id,
+                            &partial_answer,
+                            if cancelled { "cancelled" } else { "error" },
+                            "[]",
+                            false,
+                            (!cancelled).then_some(error_text.as_str()),
+                        )
+                        .map_err(|persist_error| persist_error.to_string())?;
+                    return Err(error_text);
+                }
+            };
+            match event {
+                AnswerEvent::Text(text) => {
+                    partial_answer.push_str(&text);
+                    store
+                        .update_assistant_message(
+                            &request.assistant_message_id,
+                            &partial_answer,
+                            "streaming",
+                            "[]",
+                            false,
+                            None,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    emit_chat(
+                        app,
+                        ChatEvent {
+                            generation_id: request.generation_id.clone(),
+                            kind: "text",
+                            text: Some(text),
+                            answer: None,
+                            error: None,
+                        },
+                    )?;
+                }
+                AnswerEvent::Completed(answer) => {
+                    partial_answer = answer.answer.clone();
+                    let answer_payload = RagAnswerPayload::from(answer);
+                    let citations_json = serde_json::to_string(&answer_payload.citations)
+                        .map_err(|_| "conversation citations could not be saved".to_owned())?;
+                    store
+                        .update_assistant_message(
+                            &request.assistant_message_id,
+                            &partial_answer,
+                            "complete",
+                            &citations_json,
+                            answer_payload.insufficient_evidence,
+                            None,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    emit_chat(
+                        app,
+                        ChatEvent {
+                            generation_id: request.generation_id.clone(),
+                            kind: "completed",
+                            text: None,
+                            answer: Some(answer_payload),
+                            error: None,
+                        },
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1295,20 +2823,38 @@ fn run_chat(
 }
 
 fn validate_chat_request(request: &ChatRequest) -> Result<(), String> {
-    if !valid_generation_id(&request.generation_id) {
-        return Err("generation ID is invalid".to_owned());
+    for (value, label) in [
+        (request.generation_id.as_str(), "generation"),
+        (request.workspace_id.as_str(), "workspace"),
+        (request.conversation_id.as_str(), "conversation"),
+        (request.user_message_id.as_str(), "user message"),
+        (request.assistant_message_id.as_str(), "assistant message"),
+    ] {
+        validate_entity_id(value, label)?;
+    }
+    if request
+        .edit_message_id
+        .as_deref()
+        .is_some_and(|id| !valid_generation_id(id))
+    {
+        return Err("message ID is invalid".to_owned());
     }
     if request.question.trim().is_empty() || request.question.chars().count() > MAX_QUESTION_CHARS {
         return Err("question must contain 1 to 10000 characters".to_owned());
     }
-    if request.history.len() > 8
-        || request.history.iter().any(|turn| {
-            turn.question.chars().count() > 4_000 || turn.answer.chars().count() > 4_000
-        })
-    {
-        return Err("chat history exceeds the supported size".to_owned());
-    }
     Ok(())
+}
+
+fn validate_entity_id(value: &str, label: &str) -> Result<(), String> {
+    if valid_generation_id(value) {
+        Ok(())
+    } else {
+        Err(format!("{label} ID is invalid"))
+    }
+}
+
+fn citation_source_available() -> bool {
+    true
 }
 
 fn valid_generation_id(value: &str) -> bool {
@@ -1380,12 +2926,36 @@ fn emit_chat(app: &AppHandle, event: ChatEvent) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    struct MockWorkspaceEmbedding;
+
+    impl EmbeddingProvider for MockWorkspaceEmbedding {
+        fn model_id(&self) -> &str {
+            "mock-embedding@1"
+        }
+
+        fn dimensions(&self) -> usize {
+            2
+        }
+
+        fn embed(
+            &mut self,
+            texts: &[&str],
+            _kind: rust_rag_retrieval::InputKind,
+        ) -> Result<Vec<Vec<f32>>, rust_rag_retrieval::RetrievalError> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
     #[test]
     fn chat_inputs_are_bounded_and_generation_ids_are_strict() {
         let request = ChatRequest {
             generation_id: "chat-1".to_owned(),
+            workspace_id: "default".to_owned(),
+            conversation_id: "conversation-1".to_owned(),
+            user_message_id: "user-1".to_owned(),
+            assistant_message_id: "assistant-1".to_owned(),
+            edit_message_id: None,
             question: "What is in the document?".to_owned(),
-            history: Vec::new(),
             confirm_remote: false,
             model: "qwen2.5:3b".to_owned(),
         };
@@ -1437,6 +3007,179 @@ mod tests {
         assert!(validate_document_id(&format!("sha256:{}", "a".repeat(64))).is_ok());
         assert!(validate_document_id("invalid-id").is_err());
         assert!(validate_document_path(&std::env::temp_dir()).is_err());
+    }
+
+    #[test]
+    fn workspace_backup_restores_conversations_and_rejects_unsafe_entries() {
+        let directory =
+            std::env::temp_dir().join(format!("rust-rag-backup-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).expect("test directory should be created");
+        let result = {
+            let database_path = directory.join("index.sqlite3");
+            let mut store = Store::open(&database_path).expect("database should open");
+            store
+                .create_workspace("workspace-1", "Research")
+                .expect("workspace should be created");
+            let source_path = directory.join("report.txt");
+            fs::write(&source_path, "A report with a verifiable source excerpt.")
+                .expect("source document should be created");
+            let indexed_document = ingest_file(&source_path, &IngestionConfig::default())
+                .expect("source document should ingest");
+            let file_size = fs::metadata(&source_path)
+                .expect("source metadata should be available")
+                .len();
+            store
+                .index_document_in_workspace(
+                    &indexed_document,
+                    &mut MockWorkspaceEmbedding,
+                    IndexingOptions::default(),
+                    "workspace-1",
+                    source_path.to_str(),
+                    file_size,
+                )
+                .expect("source document should be indexed");
+            store
+                .restore_conversation(
+                    "conversation-1",
+                    "workspace-1",
+                    "Evidence review",
+                    "2026-01-02T03:04:05Z",
+                    "2026-01-02T03:06:05Z",
+                    &[
+                        rust_rag_retrieval::StoredMessage {
+                            id: "message-1".to_owned(),
+                            conversation_id: "conversation-1".to_owned(),
+                            position: 0,
+                            role: "user".to_owned(),
+                            content: "What does the report say?".to_owned(),
+                            status: "complete".to_owned(),
+                            citations_json: "[]".to_owned(),
+                            insufficient_evidence: false,
+                            error: None,
+                            created_at: "2026-01-02T03:04:05Z".to_owned(),
+                        },
+                        rust_rag_retrieval::StoredMessage {
+                            id: "message-2".to_owned(),
+                            conversation_id: "conversation-1".to_owned(),
+                            position: 1,
+                            role: "assistant".to_owned(),
+                            content: "The response was cancelled.".to_owned(),
+                            status: "cancelled".to_owned(),
+                            citations_json: serde_json::to_string(&[CitationPayload {
+                                source_id: "S1".to_owned(),
+                                document_id: "sha256:historical".to_owned(),
+                                chunk_id: "chunk-1".to_owned(),
+                                filename: "report.pdf".to_owned(),
+                                page_number: Some(4),
+                                excerpt: "Historical excerpt".to_owned(),
+                                source_available: false,
+                            }])
+                            .expect("citation should serialize"),
+                            insufficient_evidence: false,
+                            error: None,
+                            created_at: "2026-01-02T03:05:05Z".to_owned(),
+                        },
+                    ],
+                )
+                .expect("conversation should be stored");
+            drop(store);
+
+            let archive_path = directory.join("backup.zip");
+            create_workspace_backup(&database_path, "workspace-1", &archive_path)
+                .expect("workspace backup should be created");
+            let manifest =
+                validate_workspace_backup(&archive_path).expect("backup should validate");
+            assert_eq!(manifest.conversations.len(), 1);
+            assert_eq!(
+                manifest.conversations[0].messages[0].content,
+                "What does the report say?"
+            );
+            assert_eq!(manifest.conversations[0].created_at, "2026-01-02T03:04:05Z");
+
+            let restored_database = directory.join("restored.sqlite3");
+            let manifest =
+                validate_workspace_backup(&archive_path).expect("backup should validate");
+            let restored = restore_workspace_backup_with_provider(
+                &directory.join("restore-data"),
+                &restored_database,
+                &archive_path,
+                "restored-1",
+                "Restored research",
+                manifest,
+                || Ok(Some(Box::new(MockWorkspaceEmbedding))),
+            )
+            .expect("workspace should restore using the deterministic test embedding");
+            assert_eq!(restored.name, "Restored research");
+            let restored_store =
+                Store::open(&restored_database).expect("restored database should open");
+            let restored_documents = restored_store
+                .list_documents_in_workspace(
+                    "restored-1",
+                    DocumentListOptions {
+                        query: None,
+                        file_type: None,
+                        sort_by: "filename",
+                        descending: false,
+                        limit: 10,
+                        offset: 0,
+                    },
+                )
+                .expect("restored document should be queryable");
+            assert_eq!(restored_documents.len(), 1);
+            assert!(
+                restored_documents[0]
+                    .source_path
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path).is_file())
+            );
+            let restored_conversations = restored_store
+                .list_conversations("restored-1", None, 10, 0)
+                .expect("restored conversation should be queryable");
+            assert_eq!(restored_conversations.len(), 1);
+            assert_eq!(restored_conversations[0].title, "Evidence review");
+            let restored_messages = restored_store
+                .conversation_messages("restored-1", &restored_conversations[0].id)
+                .expect("restored messages should be queryable");
+            assert_eq!(restored_messages[0].content, "What does the report say?");
+            assert_eq!(restored_messages[0].created_at, "2026-01-02T03:04:05Z");
+            assert_eq!(restored_messages[1].status, "cancelled");
+            let citations: Vec<CitationPayload> =
+                serde_json::from_str(&restored_messages[1].citations_json)
+                    .expect("citation JSON should remain structured");
+            assert_eq!(citations[0].source_id, "S1");
+            assert!(!citations[0].source_available);
+
+            let unsafe_archive_path = directory.join("unsafe.zip");
+            let manifest = WorkspaceBackupManifest {
+                format_version: 1,
+                workspace_name: "Unsafe".to_owned(),
+                documents: Vec::new(),
+                conversations: Vec::new(),
+            };
+            let file =
+                fs::File::create(&unsafe_archive_path).expect("unsafe archive should be created");
+            let mut archive = ZipWriter::new(file);
+            archive
+                .start_file("../escape.txt", SimpleFileOptions::default())
+                .expect("unsafe entry should be written");
+            archive
+                .write_all(b"not extracted")
+                .expect("unsafe entry should be written");
+            archive
+                .start_file("workspace.json", SimpleFileOptions::default())
+                .expect("manifest entry should be written");
+            archive
+                .write_all(&serde_json::to_vec(&manifest).expect("manifest should encode"))
+                .expect("manifest should be written");
+            archive
+                .finish()
+                .expect("unsafe archive should be finalized");
+            assert!(validate_workspace_backup(&unsafe_archive_path).is_err());
+            Ok::<(), String>(())
+        };
+        let cleanup = fs::remove_dir_all(&directory);
+        assert!(cleanup.is_ok(), "test directory should be removed");
+        result.expect("backup/restore scenario should succeed");
     }
 
     #[test]

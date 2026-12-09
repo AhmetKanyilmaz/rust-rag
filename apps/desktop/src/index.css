@@ -270,6 +270,59 @@ button:disabled {
   overflow-y: auto;
 }
 
+.sidebar-search,
+.search-field {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+  padding: 7px 9px;
+  color: var(--text-tertiary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.sidebar-search input,
+.search-field input {
+  width: 100%;
+  min-width: 0;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  outline: 0;
+}
+
+.sidebar-search input {
+  font-size: 11px;
+}
+
+.sidebar-chat-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar-chat-link {
+  flex: 1;
+  min-width: 0;
+}
+
+.sidebar-chat-actions {
+  display: none;
+  align-items: center;
+}
+
+.sidebar-chat-row:hover .sidebar-chat-actions,
+.sidebar-chat-row:focus-within .sidebar-chat-actions {
+  display: flex;
+}
+
+.sidebar-chat-actions .icon-button {
+  width: 25px;
+  height: 27px;
+}
+
 .sidebar-link {
   display: flex;
   align-items: center;
@@ -386,7 +439,33 @@ button:disabled {
 }
 
 .topbar-actions {
+  min-width: 0;
   gap: 5px;
+}
+
+.workspace-picker select,
+.document-filters select {
+  max-width: 190px;
+  padding: 7px 9px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.document-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 18px;
+}
+
+.document-filters .search-field {
+  flex: 1 1 220px;
+}
+
+.document-filters select {
+  max-width: 220px;
 }
 
 .preview-badge,
@@ -583,12 +662,24 @@ button:disabled {
 }
 
 .user-message p {
+  flex: 1;
+  min-width: 0;
   margin: 3px 0 0;
   color: var(--text);
   font-size: 14px;
   font-weight: 550;
   line-height: 1.7;
   white-space: pre-wrap;
+}
+
+.edit-question-button {
+  margin-top: 1px;
+}
+
+.message-status {
+  margin: 8px 0;
+  color: var(--text-tertiary);
+  font-size: 11px;
 }
 
 .assistant-message-content {
@@ -1245,6 +1336,12 @@ button:disabled {
 
 .document-main span {
   color: var(--text-tertiary);
+  font-size: 10px;
+}
+
+.document-main .inline-warning,
+.inline-warning {
+  color: var(--red);
   font-size: 10px;
 }
 

@@ -24,8 +24,12 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 const request: ChatRequest = {
   generationId: "generation-1",
+  workspaceId: "workspace-1",
+  conversationId: "conversation-1",
+  userMessageId: "user-1",
+  assistantMessageId: "assistant-1",
+  editMessageId: null,
   question: "What is in this document?",
-  history: [],
   confirmRemote: false,
   model: "qwen2.5:3b",
 };
@@ -92,13 +96,36 @@ describe("desktop bridge", () => {
     });
   });
 
+  it("scopes document listing and chat IPC to their workspace", async () => {
+    mocks.invoke.mockResolvedValue([]);
+    const { bridge } = await import("./bridge");
+
+    await bridge.listDocuments("workspace-a", "report", "size", true, "pdf");
+    await bridge.startChat(request, () => undefined);
+
+    expect(mocks.invoke).toHaveBeenCalledWith("list_workspace_documents", {
+      request: {
+        workspaceId: "workspace-a",
+        query: "report",
+        fileType: "pdf",
+        sortBy: "size",
+        descending: true,
+        limit: 500,
+        offset: 0,
+      },
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith("start_chat", {
+      request,
+    });
+  });
+
   it("labels browser preview and never returns a mock answer", async () => {
     mocks.isTauri.mockReturnValue(false);
     vi.stubEnv("VITE_PREVIEW_MODE", "true");
     const { bridge, isBrowserPreview } = await import("./bridge");
 
     expect(isBrowserPreview).toBe(true);
-    expect(await bridge.listDocuments()).toEqual([]);
+    expect(await bridge.listDocuments("default")).toEqual([]);
     await expect(
       bridge.startChat(request, () => undefined),
     ).rejects.toThrow("browser preview never runs mock inference");

@@ -4,14 +4,18 @@ import {
   ArrowUp,
   Check,
   Clipboard,
+  Download,
+  FolderPlus,
   FilePlus2,
   Menu,
   Paperclip,
   PanelRight,
+  Pencil,
   RotateCcw,
   ShieldCheck,
   Sun,
   Moon,
+  Trash2,
   X,
 } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
@@ -29,8 +33,8 @@ import { providerLabel, translate } from "./lib/i18n";
 import type {
   AppSettings,
   ChatEvent,
-  ChatTurn,
   Citation,
+  ConversationMessage,
   DocumentChunkPreview,
   EmbeddingModelStatus,
   IndexProgress,
@@ -41,15 +45,18 @@ import type {
   ProviderStatus,
   SettingsResponse,
   SystemOverview,
+  Workspace,
 } from "./types";
 
 type ConversationTurn = {
   id: string;
+  userMessageId: string;
   question: string;
   answer: string;
   citations: Citation[];
   insufficientEvidence: boolean;
   streaming: boolean;
+  status: ConversationMessage["status"];
   error: string | null;
   generationId: string;
 };
@@ -92,6 +99,14 @@ export default function App() {
   const [dark, setDark] = useState(true);
   const [chats, setChats] = useState<Conversation[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
+    null,
+  );
+  const [conversationSearch, setConversationSearch] = useState("");
+  const [documentSearch, setDocumentSearch] = useState("");
+  const [documentSort, setDocumentSort] = useState("filename");
+  const [documentType, setDocumentType] = useState("");
   const [question, setQuestion] = useState("");
   const [activeModel, setActiveModel] = useState(initialSettings.model);
   const [availableProviderModels, setAvailableProviderModels] = useState<
@@ -117,6 +132,11 @@ export default function App() {
   const [showSources, setShowSources] = useState(true);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const documentRequestId = useRef(0);
+  const conversationRequestId = useRef(0);
+  const conversationLoadId = useRef(0);
+  const activeWorkspaceRef = useRef(activeWorkspaceId);
+  activeWorkspaceRef.current = activeWorkspaceId;
 
   const activeChat = chats.find((chat) => chat.id === activeChatId) ?? null;
   const isGenerating = chats.some((chat) =>
@@ -128,20 +148,40 @@ export default function App() {
   );
 
   const refreshDocuments = useCallback(async () => {
-    try {
-      setDocuments(await bridge.listDocuments());
-    } catch (reason) {
-      setError(messageOf(reason, t("error")));
+    const requestId = ++documentRequestId.current;
+    if (!activeWorkspaceId) {
+      setDocuments([]);
+      return;
     }
-  }, [t]);
+    try {
+      const nextDocuments = await bridge.listDocuments(
+          activeWorkspaceId,
+          documentSearch,
+          documentSort,
+          false,
+          documentType || null,
+        );
+      if (requestId === documentRequestId.current) setDocuments(nextDocuments);
+    } catch (reason) {
+      if (requestId === documentRequestId.current) {
+        setError(messageOf(reason, t("error")));
+      }
+    }
+  }, [activeWorkspaceId, documentSearch, documentSort, documentType, t]);
 
   const importPaths = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
+      if (!activeWorkspaceId) {
+        setError(t("workspaceUnavailable"));
+        return;
+      }
       setError(null);
       try {
-        const results = await bridge.indexDocuments(paths, (progress) =>
-          setIndexProgress(progress),
+        const results = await bridge.indexDocuments(
+          paths,
+          activeWorkspaceId,
+          (progress) => setIndexProgress(progress),
         );
         await refreshDocuments();
         const failed = results.filter((result) => result.status === "failed");
@@ -158,7 +198,7 @@ export default function App() {
         setIndexProgress(null);
       }
     },
-    [refreshDocuments, t],
+    [activeWorkspaceId, refreshDocuments, t],
   );
 
   const refreshModels = useCallback(async () => {
@@ -190,16 +230,72 @@ export default function App() {
     }
   }, [t]);
 
+  const refreshWorkspaces = useCallback(async () => {
+    try {
+      const available = await bridge.listWorkspaces();
+      setWorkspaces(available);
+      setActiveWorkspaceId((current) =>
+        current && available.some((workspace) => workspace.id === current)
+          ? current
+          : available.find((workspace) => workspace.id === "default")?.id ??
+            available[0]?.id ??
+            null,
+      );
+    } catch (reason) {
+      setError(messageOf(reason, t("error")));
+    }
+  }, [t]);
+
+  const refreshConversations = useCallback(async () => {
+    const requestId = ++conversationRequestId.current;
+    if (!activeWorkspaceId) {
+      setChats([]);
+      setActiveChatId(null);
+      return;
+    }
+    try {
+      const summaries = await bridge.listConversations(
+        activeWorkspaceId,
+        conversationSearch,
+      );
+      if (requestId !== conversationRequestId.current) return;
+      setChats((current) => {
+        const existing = new Map(current.map((chat) => [chat.id, chat]));
+        return summaries.map((summary) => ({
+          id: summary.id,
+          title: summary.title,
+          turns: existing.get(summary.id)?.turns ?? [],
+        }));
+      });
+    } catch (reason) {
+      if (requestId === conversationRequestId.current) {
+        setError(messageOf(reason, t("error")));
+      }
+    }
+  }, [activeWorkspaceId, conversationSearch, t]);
+
   useEffect(() => {
     void Promise.all([
       refreshSettings(),
-      refreshDocuments(),
       refreshModels(),
       refreshSystemOverview(),
+      refreshWorkspaces(),
     ])
       .catch((reason: unknown) => setError(messageOf(reason, t("error"))))
       .finally(() => setLoading(false));
-  }, [refreshDocuments, refreshModels, refreshSettings, refreshSystemOverview, t]);
+  }, [refreshModels, refreshSettings, refreshSystemOverview, refreshWorkspaces, t]);
+
+  useEffect(() => {
+    if (!activeWorkspaceId) return;
+    setActiveChatId(null);
+    setSelectedDocument(null);
+    void refreshDocuments();
+  }, [activeWorkspaceId, refreshDocuments]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void refreshConversations(), 180);
+    return () => window.clearTimeout(timer);
+  }, [conversationSearch, refreshConversations]);
 
   useEffect(() => {
     if (!loading) void refreshSystemOverview();
@@ -221,13 +317,13 @@ export default function App() {
   }, [activeChatId, page]);
 
   useEffect(() => {
-    if (!selectedDocument) {
+    if (!selectedDocument || !activeWorkspaceId) {
       setDocumentPreview([]);
       return;
     }
     let active = true;
     void bridge
-      .previewDocument(selectedDocument.documentId)
+      .previewDocument(activeWorkspaceId, selectedDocument.documentId)
       .then((preview) => {
         if (active) setDocumentPreview(preview);
       })
@@ -237,7 +333,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [selectedDocument, t]);
+  }, [activeWorkspaceId, selectedDocument, t]);
 
   useEffect(() => {
     if (
@@ -327,6 +423,170 @@ export default function App() {
     await saveSettings(next, apiKey);
     setPage(next.provider === "ollama" ? "models" : "chat");
     await refreshSystemOverview();
+  };
+
+  const createWorkspace = async () => {
+    const name = window.prompt(t("workspaceNamePrompt"));
+    if (!name?.trim()) return;
+    try {
+      const workspace = await bridge.createWorkspace(name.trim());
+      await refreshWorkspaces();
+      setActiveWorkspaceId(workspace.id);
+    } catch (reason) {
+      setError(messageOf(reason, t("workspaceActionFailed")));
+    }
+  };
+
+  const renameWorkspace = async () => {
+    const workspace = workspaces.find((item) => item.id === activeWorkspaceId);
+    if (!workspace || workspace.id === "default") return;
+    const name = window.prompt(t("workspaceNamePrompt"), workspace.name);
+    if (!name?.trim()) return;
+    try {
+      await bridge.renameWorkspace(workspace.id, name.trim());
+      await refreshWorkspaces();
+    } catch (reason) {
+      setError(messageOf(reason, t("workspaceActionFailed")));
+    }
+  };
+
+  const deleteWorkspace = async () => {
+    const workspace = workspaces.find((item) => item.id === activeWorkspaceId);
+    if (!workspace || workspace.id === "default") return;
+    if (!window.confirm(t("confirmDeleteWorkspace"))) return;
+    try {
+      await bridge.deleteWorkspace(workspace.id);
+      await refreshWorkspaces();
+    } catch (reason) {
+      setError(messageOf(reason, t("workspaceActionFailed")));
+    }
+  };
+
+  const backupWorkspace = async () => {
+    if (!activeWorkspaceId) return;
+    try {
+      const path = await bridge.chooseExportPath(
+        "rust-rag-workspace.zip",
+        "zip",
+      );
+      if (path) await bridge.backupWorkspace(activeWorkspaceId, path);
+    } catch (reason) {
+      setError(messageOf(reason, t("backupFailed")));
+    }
+  };
+
+  const restoreWorkspace = async () => {
+    try {
+      const path = await bridge.chooseBackupFile();
+      if (!path) return;
+      const name = window.prompt(t("restoreWorkspaceName"));
+      if (!name?.trim()) return;
+      const restored = await bridge.restoreWorkspace(
+        crypto.randomUUID(),
+        name.trim(),
+        path,
+      );
+      await refreshWorkspaces();
+      setActiveWorkspaceId(restored.id);
+    } catch (reason) {
+      setError(messageOf(reason, t("restoreFailed")));
+    }
+  };
+
+  const exportConversation = async (
+    conversationId: string,
+    format: "markdown" | "json",
+  ) => {
+    if (!activeWorkspaceId) return;
+    try {
+      const extension = format === "markdown" ? "md" : "json";
+      const path = await bridge.chooseExportPath(
+        `conversation.${extension}`,
+        extension,
+      );
+      if (!path) return;
+      const contents = await bridge.exportConversation(
+        activeWorkspaceId,
+        conversationId,
+        format,
+      );
+      await bridge.writeExportFile(path, contents, extension);
+    } catch (reason) {
+      setError(messageOf(reason, t("exportFailed")));
+    }
+  };
+
+  const renameConversation = async (conversationId: string) => {
+    if (!activeWorkspaceId) return;
+    const conversation = chats.find((chat) => chat.id === conversationId);
+    const title = window.prompt(
+      t("conversationNamePrompt"),
+      conversation?.title,
+    );
+    if (!title?.trim()) return;
+    try {
+      await bridge.renameConversation(
+        activeWorkspaceId,
+        conversationId,
+        title.trim(),
+      );
+      await refreshConversations();
+    } catch (reason) {
+      setError(messageOf(reason, t("conversationActionFailed")));
+    }
+  };
+
+  const deleteConversation = async (conversationId: string) => {
+    if (!activeWorkspaceId || !window.confirm(t("confirmDeleteConversation"))) {
+      return;
+    }
+    try {
+      await bridge.deleteConversation(activeWorkspaceId, conversationId);
+      setChats((current) => current.filter((chat) => chat.id !== conversationId));
+      if (activeChatId === conversationId) setActiveChatId(null);
+    } catch (reason) {
+      setError(messageOf(reason, t("conversationActionFailed")));
+    }
+  };
+
+  const loadConversation = async (conversationId: string) => {
+    if (!activeWorkspaceId) return;
+    const workspaceId = activeWorkspaceId;
+    const requestId = ++conversationLoadId.current;
+    setActiveChatId(conversationId);
+    setPage("chat");
+    const currentChat = chats.find((chat) => chat.id === conversationId);
+    if (currentChat?.turns.length) return;
+    try {
+      const messages = await bridge.getConversationMessages(
+        workspaceId,
+        conversationId,
+      );
+      if (
+        requestId !== conversationLoadId.current ||
+        activeWorkspaceRef.current !== workspaceId
+      ) {
+        return;
+      }
+      setChats((current) =>
+        current.map((chat) =>
+          chat.id === conversationId
+            ? {
+                ...chat,
+                turns: turnsFromMessages(messages),
+              }
+            : chat,
+        ),
+      );
+    } catch (reason) {
+      setError(messageOf(reason, t("conversationActionFailed")));
+    }
+  };
+
+  const editTurn = async (turn: ConversationTurn) => {
+    const revised = window.prompt(t("editQuestionPrompt"), turn.question);
+    if (revised === null || !revised.trim()) return;
+    await sendQuestion(revised, true, turn.userMessageId);
   };
 
   const startModelDownload = async (
@@ -449,9 +709,10 @@ export default function App() {
 
   async function deleteDocument(document: IndexedDocument) {
     if (!window.confirm(t("confirmDelete"))) return;
+    if (!activeWorkspaceId) return;
     setError(null);
     try {
-      await bridge.deleteDocument(document.documentId);
+      await bridge.deleteDocument(activeWorkspaceId, document.documentId);
       setDocuments((current) =>
         current.filter((entry) => entry.documentId !== document.documentId),
       );
@@ -460,6 +721,31 @@ export default function App() {
       }
     } catch (reason) {
       setError(`${t("deleteFailed")} ${messageOf(reason, t("error"))}`);
+    }
+  }
+
+  async function reindexDocument(document: IndexedDocument) {
+    if (!activeWorkspaceId) return;
+    try {
+      const result = await bridge.reindexDocument(
+        activeWorkspaceId,
+        document.documentId,
+      );
+      if (result.status === "failed") {
+        setError(`${t("reindexFailed")} ${result.error ?? ""}`);
+      }
+      await refreshDocuments();
+    } catch (reason) {
+      setError(messageOf(reason, t("reindexFailed")));
+    }
+  }
+
+  async function openOriginalDocument(document: IndexedDocument) {
+    if (!activeWorkspaceId) return;
+    try {
+      await bridge.openOriginalDocument(activeWorkspaceId, document.documentId);
+    } catch (reason) {
+      setError(messageOf(reason, t("sourceUnavailable")));
     }
   }
 
@@ -493,27 +779,43 @@ export default function App() {
 
   async function sendQuestion(
     questionValue: string,
-    historyOverride?: ChatTurn[],
     replaceLast = false,
+    editMessageId?: string,
   ) {
     const value = questionValue.trim();
-    if (!value || isGenerating) return;
-    const priorChat = activeChat;
-    const chatId = priorChat?.id ?? crypto.randomUUID();
-    const priorTurns = priorChat
-      ? replaceLast
+    if (!value || isGenerating || !activeWorkspaceId) return;
+    let priorChat = activeChat;
+    if (!priorChat) {
+      try {
+        const created = await bridge.createConversation(activeWorkspaceId);
+        priorChat = { id: created.id, title: created.title, turns: [] };
+        setChats((current) => [priorChat!, ...current]);
+      } catch (reason) {
+        setError(messageOf(reason, t("conversationActionFailed")));
+        return;
+      }
+    }
+    const chatId = priorChat.id;
+    const editIndex = editMessageId
+      ? priorChat.turns.findIndex((turn) => turn.userMessageId === editMessageId)
+      : -1;
+    const priorTurns = editIndex >= 0
+      ? priorChat.turns.slice(0, editIndex)
+      : replaceLast
         ? priorChat.turns.slice(0, -1)
-        : [...priorChat.turns]
-      : [];
+        : [...priorChat.turns];
+    const userMessageId = editMessageId ?? crypto.randomUUID();
     const turnId = crypto.randomUUID();
     const generationId = crypto.randomUUID();
     const turn: ConversationTurn = {
       id: turnId,
+      userMessageId,
       question: value,
       answer: "",
       citations: [],
       insufficientEvidence: false,
       streaming: true,
+      status: "streaming",
       error: null,
       generationId,
     };
@@ -524,7 +826,9 @@ export default function App() {
         return [
           {
             id: chatId,
-            title: value.slice(0, 48),
+            title: priorChat!.title === "New conversation"
+              ? value.slice(0, 48)
+              : priorChat!.title,
             turns: nextTurns,
           },
           ...current,
@@ -539,18 +843,16 @@ export default function App() {
     setQuestion("");
     setError(null);
 
-    const history =
-      historyOverride ??
-      priorTurns.map((previous) => ({
-        question: previous.question,
-        answer: previous.answer,
-      }));
     try {
       await bridge.startChat(
         {
           generationId,
+          workspaceId: activeWorkspaceId,
+          conversationId: chatId,
+          userMessageId,
+          assistantMessageId: turnId,
+          editMessageId: editMessageId ?? null,
           question: value,
-          history,
           confirmRemote: !endpointIsRemote(settings.endpoint) || remoteConfirmed,
           model: activeModel,
         },
@@ -582,21 +884,30 @@ export default function App() {
           citations: event.answer.citations,
           insufficientEvidence: event.answer.insufficientEvidence,
           streaming: false,
+          status: "complete",
         }));
         setRemoteConfirmed(false);
+        void refreshConversations();
         break;
       case "stopped":
-        updateTurn(chatId, turnId, (turn) => ({ ...turn, streaming: false }));
+        updateTurn(chatId, turnId, (turn) => ({
+          ...turn,
+          streaming: false,
+          status: "cancelled",
+        }));
         setRemoteConfirmed(false);
+        void refreshConversations();
         break;
       case "error":
         updateTurn(chatId, turnId, (turn) => ({
           ...turn,
           streaming: false,
+          status: "error",
           error: event.error,
         }));
         setError(event.error);
         setRemoteConfirmed(false);
+        void refreshConversations();
         break;
     }
   }
@@ -615,11 +926,7 @@ export default function App() {
     if (!activeChat?.turns.length || isGenerating) return;
     const last = activeChat.turns.at(-1);
     if (!last) return;
-    const history = activeChat.turns.slice(0, -1).map((turn) => ({
-      question: turn.question,
-      answer: turn.answer,
-    }));
-    await sendQuestion(last.question, history, true);
+    await sendQuestion(last.question, true, last.userMessageId);
   }
 
   async function copyAnswer(turn: ConversationTurn) {
@@ -674,13 +981,17 @@ export default function App() {
         activeChatId={activeChatId}
         settings={settings}
         collapsed={collapsed}
+        conversationSearch={conversationSearch}
         onPageChange={setPage}
+        onConversationSearchChange={setConversationSearch}
         onNewChat={startNewChat}
         onSelectChat={(id) => {
-          setActiveChatId(id);
-          setPage("chat");
+          void loadConversation(id);
           setSelectedSourceId(null);
         }}
+        onRenameChat={(id) => void renameConversation(id)}
+        onDeleteChat={(id) => void deleteConversation(id)}
+        onExportChat={(id, format) => void exportConversation(id, format)}
         onToggle={() => setCollapsed((value) => !value)}
       />
 
@@ -703,6 +1014,73 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
+            {workspaces.length > 0 && (
+              <>
+                <label className="workspace-picker">
+                  <span className="sr-only">{t("workspace")}</span>
+                  <select
+                    value={activeWorkspaceId ?? ""}
+                    onChange={(event) =>
+                      setActiveWorkspaceId(event.target.value || null)
+                    }
+                    aria-label={t("workspace")}
+                  >
+                    {workspaces.map((workspace) => (
+                      <option key={workspace.id} value={workspace.id}>
+                        {workspace.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => void createWorkspace()}
+                  aria-label={t("createWorkspace")}
+                  title={t("createWorkspace")}
+                >
+                  <FolderPlus size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => void renameWorkspace()}
+                  disabled={activeWorkspaceId === "default"}
+                  aria-label={t("renameWorkspace")}
+                  title={t("renameWorkspace")}
+                >
+                  <Pencil size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button danger-button"
+                  onClick={() => void deleteWorkspace()}
+                  disabled={activeWorkspaceId === "default"}
+                  aria-label={t("deleteWorkspace")}
+                  title={t("deleteWorkspace")}
+                >
+                  <Trash2 size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => void backupWorkspace()}
+                  aria-label={t("backupWorkspace")}
+                  title={t("backupWorkspace")}
+                >
+                  <Download size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => void restoreWorkspace()}
+                  aria-label={t("restoreWorkspace")}
+                  title={t("restoreWorkspace")}
+                >
+                  <RotateCcw size={15} />
+                </button>
+              </>
+            )}
             {isBrowserPreview && (
               <span className="preview-badge">{t("previewBadge")}</span>
             )}
@@ -771,6 +1149,17 @@ export default function App() {
                         <div className="user-message">
                           <span className="user-avatar">A</span>
                           <p>{turn.question}</p>
+                          {!turn.streaming && (
+                            <button
+                              type="button"
+                              className="text-icon-button edit-question-button"
+                              onClick={() => void editTurn(turn)}
+                              aria-label={t("editQuestion")}
+                              title={t("editQuestion")}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                          )}
                         </div>
                         <div className="assistant-message">
                           <span className="assistant-avatar">
@@ -804,6 +1193,13 @@ export default function App() {
                                 {turn.error}
                               </p>
                             )}
+                            {!turn.streaming &&
+                              turn.status !== "complete" &&
+                              !turn.error && (
+                                <p className="message-status" role="status">
+                                  {t(turn.status)}
+                                </p>
+                              )}
                             <div className="message-actions">
                               {!turn.streaming && turn.answer && (
                                 <button
@@ -959,13 +1355,21 @@ export default function App() {
               selectedDocumentId={selectedDocument?.documentId ?? null}
               progress={indexProgress}
               previewMode={isBrowserPreview}
+              search={documentSearch}
+              sortBy={documentSort}
+              fileType={documentType}
               onChooseFiles={() => void chooseFiles()}
               onPreviewFile={previewFileSelected}
+              onSearchChange={setDocumentSearch}
+              onSortChange={setDocumentSort}
+              onFileTypeChange={setDocumentType}
               onSelectDocument={(document) => {
                 setSelectedDocument(document);
                 setSelectedSourceId(null);
               }}
               onDeleteDocument={(document) => void deleteDocument(document)}
+              onReindexDocument={(document) => void reindexDocument(document)}
+              onOpenOriginal={(document) => void openOriginalDocument(document)}
             />
           )}
 
@@ -1059,6 +1463,50 @@ function settingsFromResponse(response: SettingsResponse): AppSettings {
     temperature: response.temperature,
     offlineMode: response.offlineMode,
   };
+}
+
+function turnsFromMessages(messages: ConversationMessage[]): ConversationTurn[] {
+  const turns: ConversationTurn[] = [];
+  for (const message of messages) {
+    if (message.role === "user") {
+      turns.push({
+        id: message.id,
+        userMessageId: message.id,
+        question: message.content,
+        answer: "",
+        citations: [],
+        insufficientEvidence: false,
+        streaming: false,
+        status: "complete",
+        error: null,
+        generationId: "",
+      });
+      continue;
+    }
+    const last = turns.at(-1);
+    if (!last || last.answer) {
+      turns.push({
+        id: message.id,
+        userMessageId: "",
+        question: "",
+        answer: message.content,
+        citations: message.citations,
+        insufficientEvidence: message.insufficientEvidence,
+        streaming: message.status === "streaming",
+        status: message.status,
+        error: message.error,
+        generationId: "",
+      });
+      continue;
+    }
+    last.answer = message.content;
+    last.citations = message.citations;
+    last.insufficientEvidence = message.insufficientEvidence;
+    last.streaming = message.status === "streaming";
+    last.status = message.status;
+    last.error = message.error;
+  }
+  return turns;
 }
 
 function messageOf(reason: unknown, fallback: string): string {

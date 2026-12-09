@@ -3528,12 +3528,15 @@ dependencies = [
  "rust-rag-retrieval",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
  "url",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

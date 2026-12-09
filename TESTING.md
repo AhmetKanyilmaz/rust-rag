@@ -17,10 +17,16 @@ git diff --check
 ```
 
 `cargo fmt --all` can be used instead of the format check to apply formatting.
-The current Linux validation passed all 72 Rust workspace tests, with the
-separate E5 model-dependent test still ignored by default. Workspace checking,
-Clippy, frontend lint/typecheck/tests (9 tests), the production frontend build,
-and native Tauri Debian packaging also passed. Full workspace commands that
+The Phase 7 baseline passed 72 Rust tests (the separate E5 model-dependent
+test was ignored), 9 frontend tests, workspace checks, Clippy, frontend
+production build, and native Tauri Debian packaging. Phase 8 validation for
+this implementation passed `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace` (76 passed, one E5 model-dependent test ignored).
+Frontend typecheck, lint, all 12 tests, production build, and the native Linux
+Debian package build also passed. The production JS chunk is 502.46 kB and
+triggers Vite's 500 kB advisory. Full workspace commands that
 compile the Tauri crate need the Linux system packages below; before installing
 them, use:
 
@@ -110,6 +116,35 @@ partial files for Range resume where supported, and can be cancelled/retried.
 The SHA-256 manifest is calculated from the downloaded local files and detects
 subsequent changes; it is not a signed upstream checksum. Automated validation
 does not download real model weights or contact model registries.
+
+## Phase 8 persistence and workspace tests
+
+The desktop unit tests create a temporary SQLite database and ZIP fixture,
+then verify a document and conversation restore with a deterministic mock
+embedding provider. They also verify cancelled-message status, timestamp and
+structured-citation preservation, content hashes, and rejection of an unsafe
+archive entry. These tests do not load or download model weights. Retrieval
+tests cover transactional migrations, legacy-document association, workspace
+isolation in semantic and lexical search, content sharing, message persistence,
+editing/truncation, and case-insensitive document format filters.
+
+Run the focused checks from the repository root:
+
+```sh
+cargo test -p rust-rag-retrieval --test retrieval
+cargo test -p rust-rag-desktop --lib
+npm --prefix apps/desktop run typecheck
+npm --prefix apps/desktop run lint
+npm --prefix apps/desktop test
+npm --prefix apps/desktop run build
+```
+
+In the desktop UI, the active workspace scopes chat and document operations.
+The sidebar loads conversation summaries in pages of 50; workspace backup
+contains indexed source files plus chat history, and restoring documents
+requires the already-downloaded embedding model to pass its local integrity
+manifest check. Conversation-only backups do not require an embedding model.
+Exports contain citations but no API credentials.
 
 ## Local E5 smoke test
 
