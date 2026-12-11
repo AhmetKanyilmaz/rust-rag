@@ -73,6 +73,21 @@ impl FastEmbedProvider {
             engine,
         })
     }
+
+    /// Re-tune the inference batch size without reloading the model weights.
+    pub fn set_batch_size(&mut self, batch_size: usize) -> Result<(), RetrievalError> {
+        if batch_size == 0 {
+            return Err(RetrievalError::InvalidInput(
+                "embedding batch size must be greater than zero",
+            ));
+        }
+        self.batch_size = batch_size;
+        Ok(())
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
 }
 
 impl EmbeddingProvider for FastEmbedProvider {

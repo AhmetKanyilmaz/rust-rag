@@ -20,6 +20,10 @@ export type AppSettings = {
   maxOutputTokens: number;
   temperature: number;
   offlineMode: boolean;
+  performanceProfile: PerformanceProfile;
+  customContextTokens: number | null;
+  customEmbeddingBatchSize: number | null;
+  customGpuLayers: number | null;
 };
 
 export type SettingsResponse = AppSettings & {
@@ -109,6 +113,97 @@ export type SystemOverview = {
   ollamaRunning: boolean;
   ollamaError: string | null;
   installedModels: LocalModelInfo[];
+};
+
+export type GpuVendor = "nvidia" | "amd" | "intel" | "apple" | "unknown";
+
+export type GpuInfo = {
+  vendor: GpuVendor;
+  name: string | null;
+  vramBytes: number | null;
+  unifiedMemory: boolean;
+  source: string;
+};
+
+export type HardwareProfile = {
+  cpu: {
+    architecture: string;
+    brand: string | null;
+    logicalCores: number | null;
+    physicalCores: number | null;
+  };
+  memory: {
+    totalBytes: number | null;
+    availableBytes: number | null;
+  };
+  disk: {
+    totalBytes: number | null;
+    availableBytes: number | null;
+  };
+  gpus: GpuInfo[];
+  detectionNotes: string[];
+};
+
+export type PerformanceProfile =
+  | "economy"
+  | "balanced"
+  | "performance"
+  | "custom";
+
+export type ModelFit =
+  | "gpu"
+  | "hybrid"
+  | "cpuOnly"
+  | "insufficient"
+  | "unknown";
+
+export type AccelerationMode = "cpu" | "gpu" | "hybrid" | "unknown";
+
+export type GpuOffloadPolicy = "auto" | "disabled" | "maximum";
+
+export type PerformanceTuning = {
+  profile: PerformanceProfile;
+  contextTokens: number;
+  embeddingBatchSize: number;
+  memoryReservePercent: number;
+  gpuOffload: GpuOffloadPolicy;
+  gpuLayers: number | null;
+};
+
+export type CustomPerformanceTuning = {
+  contextTokens?: number | null;
+  embeddingBatchSize?: number | null;
+  gpuLayers?: number | null;
+};
+
+export type ModelRecommendation = {
+  id: string;
+  displayName: string;
+  parameterSize: string;
+  quantization: string;
+  estimatedWeightBytes: number;
+  estimatedContextBytes: number;
+  estimatedTotalBytes: number;
+  minimumTotalMemoryBytes: number;
+  fit: ModelFit;
+  estimatedGpuLayers: number | null;
+  recommended: boolean;
+  reasons: string[];
+};
+
+export type HardwareRecommendations = {
+  hardware: HardwareProfile;
+  tuning: PerformanceTuning;
+  acceleration: AccelerationMode;
+  gpuAccelerationAvailable: boolean;
+  gpuAccelerationGuaranteed: boolean;
+  usableMemoryBytes: number | null;
+  usableVramBytes: number | null;
+  unifiedMemory: boolean;
+  recommendedEmbeddingBatchSize: number;
+  models: ModelRecommendation[];
+  recommendedModelId: string | null;
+  notes: string[];
 };
 
 export type ModelDownloadEvent = {

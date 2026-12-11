@@ -240,38 +240,44 @@ fn build_context(
         return Err(RagError::ContextBudgetTooSmall);
     }
     let prompt_budget = budget - reserve;
-    let mut recent_history = Vec::new();
-    for turn in history.iter().rev().take(6) {
-        let mut candidate_history = Vec::with_capacity(recent_history.len() + 1);
-        candidate_history.push(turn.clone());
-        candidate_history.extend(recent_history.iter().cloned());
-        let candidate_prompt = fixed_prompt(question, &candidate_history)?;
-        if candidate_prompt.len() > prompt_budget {
-            break;
-        }
-        recent_history = candidate_history;
-    }
-
-    let fixed_prompt = fixed_prompt(question, &recent_history)?;
-    if fixed_prompt.len() > prompt_budget {
-        return Err(RagError::ContextBudgetTooSmall);
-    }
+    let fixed_prompt = fitting_fixed_prompt(question, history, prompt_budget)?;
 
     let mut sources = Vec::new();
+    // Length of the evidence JSON array: `[` + items joined by `,` + `]`.
+    // Tracking it incrementally avoids re-serializing every earlier source for
+    // every candidate, which was quadratic in the number of retrieved results.
+    let mut evidence_len = 2_usize;
     for result in results {
+        // Retrieval already de-duplicates chunks, but callers can supply repeated
+        // results; sending the same evidence twice only wastes context tokens.
+        if sources
+            .iter()
+            .any(|source: &ContextSource| source.result.chunk_id == result.chunk_id)
+        {
+            continue;
+        }
         let source = ContextSource {
             source_id: format!("S{}", sources.len() + 1),
             result: result.clone(),
         };
-        if source_fits(&fixed_prompt, &sources, &source, prompt_budget)? {
+        let comma = usize::from(!sources.is_empty());
+        let item_len = encoded_source_len(&source)? + comma;
+        if fixed_prompt.len() + evidence_len + item_len <= prompt_budget {
+            evidence_len += item_len;
             sources.push(source);
             continue;
         }
 
-        if let Some(source) =
-            truncate_source(&fixed_prompt, &sources, source, prompt_budget, &tokenizer)?
-        {
-            sources.push(source);
+        if let Some(truncated) = truncate_source(
+            &fixed_prompt,
+            evidence_len,
+            comma,
+            source,
+            prompt_budget,
+            &tokenizer,
+        )? {
+            evidence_len += encoded_source_len(&truncated)? + comma;
+            sources.push(truncated);
         }
     }
 
@@ -283,6 +289,36 @@ fn build_context(
     Ok((prompt, sources))
 }
 
+/// Build the question and history prefix, keeping the newest history turns that
+/// fit. Each turn is serialized once instead of cloning the whole history on
+/// every candidate step.
+fn fitting_fixed_prompt(
+    question: &str,
+    history: &[ChatTurn],
+    prompt_budget: usize,
+) -> Result<String, RagError> {
+    let template_len = fixed_prompt(question, &[])?.len() - 2;
+    let mut history_len = 2_usize;
+    let mut keep = 0_usize;
+    for (step, turn) in history.iter().rev().take(6).enumerate() {
+        let turn_len = serde_json::to_string(turn)
+            .map_err(|_| RagError::InvalidInput("could not encode chat history"))?
+            .len();
+        history_len += turn_len + usize::from(step > 0);
+        if template_len + history_len > prompt_budget {
+            break;
+        }
+        keep = step + 1;
+    }
+
+    let recent_history = &history[history.len().saturating_sub(keep)..];
+    let fixed_prompt = fixed_prompt(question, recent_history)?;
+    if fixed_prompt.len() > prompt_budget {
+        return Err(RagError::ContextBudgetTooSmall);
+    }
+    Ok(fixed_prompt)
+}
+
 fn fixed_prompt(question: &str, history: &[ChatTurn]) -> Result<String, RagError> {
     let history_json = serde_json::to_string(history)
         .map_err(|_| RagError::InvalidInput("could not encode chat history"))?;
@@ -291,21 +327,41 @@ fn fixed_prompt(question: &str, history: &[ChatTurn]) -> Result<String, RagError
     ))
 }
 
-fn source_fits(
-    fixed_prompt: &str,
-    sources: &[ContextSource],
-    candidate: &ContextSource,
-    budget: usize,
+/// Serialized length of a single evidence item.
+///
+/// `serde_json` writes array elements independently, so the encoded array length
+/// is exactly two brackets plus the item lengths plus one comma per separator.
+/// Tracking those lengths incrementally keeps context fitting linear in the
+/// number of retrieved results.
+fn encoded_source_len(source: &ContextSource) -> Result<usize, RagError> {
+    let prompt_source = PromptSource {
+        source_id: &source.source_id,
+        filename: &source.result.filename,
+        page_number: source.result.page_number,
+        chunk_id: &source.result.chunk_id,
+        excerpt: &source.result.text,
+    };
+    serde_json::to_string(&prompt_source)
+        .map(|encoded| encoded.len())
+        .map_err(|_| RagError::InvalidInput("could not encode retrieved evidence"))
+}
+
+/// Test whether `candidate` with its text truncated to `text_len` bytes fits in
+/// the remaining evidence budget without re-encoding earlier sources.
+fn truncated_source_fits(
+    candidate: &mut ContextSource,
+    text: &str,
+    text_len: usize,
+    headroom: usize,
 ) -> Result<bool, RagError> {
-    let mut sources = sources.to_vec();
-    sources.push(candidate.clone());
-    let evidence = encode_sources(&sources)?;
-    Ok(fixed_prompt.len().saturating_add(evidence.len()) <= budget)
+    candidate.result.text = text[..text_len].to_owned();
+    Ok(encoded_source_len(candidate)? <= headroom)
 }
 
 fn truncate_source(
     fixed_prompt: &str,
-    sources: &[ContextSource],
+    evidence_len: usize,
+    separator_len: usize,
     mut candidate: ContextSource,
     budget: usize,
     tokenizer: &impl Tokenizer,
@@ -314,29 +370,32 @@ fn truncate_source(
         return Ok(None);
     }
 
-    let available_bytes = budget
+    // Space left for this item once the prompt, the evidence already accepted,
+    // and the array separator are accounted for.
+    let headroom = budget
         .saturating_sub(fixed_prompt.len())
-        .min(candidate.result.text.len());
-    if available_bytes == 0 {
+        .saturating_sub(evidence_len)
+        .saturating_sub(separator_len);
+    if headroom == 0 {
         return Ok(None);
     }
 
-    let original_text = candidate.result.text.clone();
+    let original_text = std::mem::take(&mut candidate.result.text);
     let token_ends: Vec<_> = tokenizer
-        .token_offsets(&candidate.result.text)
+        .token_offsets(&original_text)
         .into_iter()
         .map(|range| range.end)
-        .filter(|end| *end <= available_bytes)
+        .filter(|end| *end <= original_text.len())
         .collect();
     if let Some(end) =
-        largest_fitting_prefix(fixed_prompt, sources, &candidate, budget, &token_ends)?
+        largest_fitting_prefix(&mut candidate, &original_text, headroom, &token_ends)?
     {
-        candidate.result.text.truncate(end);
+        candidate.result.text = original_text[..end].to_owned();
         return Ok(Some(candidate));
     }
 
     let mut low = 0;
-    let mut high = available_bytes;
+    let mut high = original_text.len();
     while low < high {
         let mut middle = low + (high - low).div_ceil(2);
         while middle > low && !original_text.is_char_boundary(middle) {
@@ -351,9 +410,7 @@ fn truncate_source(
                 break;
             }
         }
-        candidate.result.text = original_text[..middle].to_owned();
-        let fits = source_fits(fixed_prompt, sources, &candidate, budget)?;
-        if fits {
+        if truncated_source_fits(&mut candidate, &original_text, middle, headroom)? {
             low = middle;
         } else {
             high = middle - 1;
@@ -363,8 +420,7 @@ fn truncate_source(
     if low == 0 {
         return Ok(None);
     }
-    candidate.result.text = original_text[..low].to_owned();
-    if source_fits(fixed_prompt, sources, &candidate, budget)? {
+    if truncated_source_fits(&mut candidate, &original_text, low, headroom)? {
         Ok(Some(candidate))
     } else {
         Ok(None)
@@ -372,10 +428,9 @@ fn truncate_source(
 }
 
 fn largest_fitting_prefix(
-    fixed_prompt: &str,
-    sources: &[ContextSource],
-    candidate: &ContextSource,
-    budget: usize,
+    candidate: &mut ContextSource,
+    original_text: &str,
+    headroom: usize,
     ends: &[usize],
 ) -> Result<Option<usize>, RagError> {
     let mut low = 0;
@@ -383,9 +438,7 @@ fn largest_fitting_prefix(
     let mut best = None;
     while low < high {
         let middle = low + (high - low).div_ceil(2);
-        let mut candidate = candidate.clone();
-        candidate.result.text.truncate(ends[middle - 1]);
-        if source_fits(fixed_prompt, sources, &candidate, budget)? {
+        if truncated_source_fits(candidate, original_text, ends[middle - 1], headroom)? {
             best = Some(ends[middle - 1]);
             low = middle;
         } else {

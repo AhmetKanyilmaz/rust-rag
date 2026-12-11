@@ -17,6 +17,10 @@ const settings: AppSettings = {
   maxOutputTokens: 512,
   temperature: 0.2,
   offlineMode: true,
+  performanceProfile: "balanced",
+  customContextTokens: null,
+  customEmbeddingBatchSize: null,
+  customGpuLayers: null,
 };
 
 const document: IndexedDocument = {

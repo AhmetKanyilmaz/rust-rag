@@ -1,13 +1,14 @@
 mod commands;
+mod hardware;
 mod settings;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rust_rag_providers::CancellationToken;
-use rust_rag_retrieval::Store;
+use rust_rag_retrieval::{EmbeddingRuntime, Store};
 use settings::DesktopSettings;
 use tauri::{Manager, Wry};
 
@@ -18,10 +19,23 @@ pub(crate) struct AppState {
     settings: Mutex<DesktopSettings>,
     jobs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     download_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// One reusable embedding provider per process; never downloads weights.
+    embedding_runtime: Arc<EmbeddingRuntime>,
+    /// Hardware-bounded batch size applied to the resident provider.
+    embedding_batch_size: Arc<AtomicUsize>,
 }
 
 impl AppState {
     fn new(data_dir: PathBuf, settings: DesktopSettings) -> Self {
+        // Detection runs once at startup using the saved profile so the chosen
+        // limits survive an application restart. An invalid profile falls back
+        // to balanced instead of blocking startup.
+        let (profile, custom) = match settings.performance_profile() {
+            Ok(profile) => (profile, settings.custom_performance()),
+            Err(_) => (crate::hardware::PerformanceProfile::Balanced, None),
+        };
+        let embedding_batch_size =
+            crate::hardware::embedding_batch_size_for_profile(&data_dir, profile, custom);
         Self {
             database_path: data_dir.join("index.sqlite3"),
             settings_path: data_dir.join("settings.json"),
@@ -29,7 +43,18 @@ impl AppState {
             settings: Mutex::new(settings),
             jobs: Arc::default(),
             download_jobs: Arc::default(),
+            embedding_runtime: Arc::new(EmbeddingRuntime::new()),
+            embedding_batch_size: Arc::new(AtomicUsize::new(embedding_batch_size)),
         }
+    }
+
+    fn embedding_batch_size(&self) -> usize {
+        self.embedding_batch_size.load(Ordering::Relaxed).max(1)
+    }
+
+    fn set_embedding_batch_size(&self, batch_size: usize) {
+        self.embedding_batch_size
+            .store(batch_size.max(1), Ordering::Relaxed);
     }
 }
 
@@ -81,6 +106,10 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::delete_document,
             commands::list_embedding_models,
             commands::get_system_overview,
+            commands::get_hardware_profile,
+            commands::get_hardware_recommendations,
+            commands::apply_performance_profile,
+            commands::release_embedding_runtime,
             commands::download_embedding_model,
             commands::delete_embedding_model_cache,
             commands::verify_embedding_model,

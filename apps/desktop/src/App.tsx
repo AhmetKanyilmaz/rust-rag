@@ -35,13 +35,16 @@ import type {
   ChatEvent,
   Citation,
   ConversationMessage,
+  CustomPerformanceTuning,
   DocumentChunkPreview,
   EmbeddingModelStatus,
+  HardwareRecommendations,
   IndexProgress,
   IndexedDocument,
   LocalModelInfo,
   ModelDownloadEvent,
   Page,
+  PerformanceProfile,
   ProviderStatus,
   SettingsResponse,
   SystemOverview,
@@ -80,6 +83,10 @@ const initialSettings: AppSettings = {
   maxOutputTokens: 512,
   temperature: 0.2,
   offlineMode: true,
+  performanceProfile: "balanced",
+  customContextTokens: null,
+  customEmbeddingBatchSize: null,
+  customGpuLayers: null,
 };
 
 export default function App() {
@@ -91,6 +98,7 @@ export default function App() {
   const [systemOverview, setSystemOverview] = useState<SystemOverview | null>(
     null,
   );
+  const [hardware, setHardware] = useState<HardwareRecommendations | null>(null);
   const [localModels, setLocalModels] = useState<LocalModelInfo[]>([]);
   const [modelDownload, setModelDownload] =
     useState<ModelDownloadEvent | null>(null);
@@ -230,6 +238,34 @@ export default function App() {
     }
   }, [t]);
 
+  const refreshHardware = useCallback(async () => {
+    try {
+      const custom =
+        settings.performanceProfile === "custom"
+          ? {
+              contextTokens: settings.customContextTokens,
+              embeddingBatchSize: settings.customEmbeddingBatchSize,
+              gpuLayers: settings.customGpuLayers,
+            }
+          : undefined;
+      // Read-only: fetching recommendations never changes the active profile.
+      setHardware(
+        await bridge.getHardwareRecommendations(
+          settings.performanceProfile,
+          custom,
+        ),
+      );
+    } catch (reason) {
+      setModelError(messageOf(reason, t("performanceError")));
+    }
+  }, [
+    settings.performanceProfile,
+    settings.customContextTokens,
+    settings.customEmbeddingBatchSize,
+    settings.customGpuLayers,
+    t,
+  ]);
+
   const refreshWorkspaces = useCallback(async () => {
     try {
       const available = await bridge.listWorkspaces();
@@ -300,6 +336,10 @@ export default function App() {
   useEffect(() => {
     if (!loading) void refreshSystemOverview();
   }, [loading, settings.provider, settings.endpoint, refreshSystemOverview]);
+
+  useEffect(() => {
+    if (!loading) void refreshHardware();
+  }, [loading, refreshHardware]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -414,6 +454,19 @@ export default function App() {
     await bridge.removeApiKey();
     await refreshSettings();
   };
+
+  const applyPerformanceProfile = async (
+    profile: PerformanceProfile,
+    custom?: CustomPerformanceTuning,
+  ) => {
+    const response = await bridge.applyPerformanceProfile(profile, custom);
+    setHardware(response);
+    // Reload so the effective context budget and saved profile are reflected.
+    await refreshSettings();
+  };
+
+  const releaseEmbeddingModels = async () =>
+    bridge.releaseEmbeddingRuntime();
 
   const checkProvider = async (confirmRemote: boolean) => {
     setProviderStatus(await bridge.checkProvider(confirmRemote));
@@ -1407,6 +1460,7 @@ export default function App() {
               settingsResponse={settingsResponse}
               models={models}
               providerStatus={providerStatus}
+              hardware={hardware}
               saveError={saveError}
               saving={saving}
               previewMode={isBrowserPreview}
@@ -1414,6 +1468,8 @@ export default function App() {
               onSave={saveSettings}
               onRemoveApiKey={removeApiKey}
               onCheckProvider={checkProvider}
+              onApplyProfile={applyPerformanceProfile}
+              onReleaseModels={releaseEmbeddingModels}
               onThemeToggle={() => setDark((value) => !value)}
               isDark={dark}
             />
@@ -1462,6 +1518,10 @@ function settingsFromResponse(response: SettingsResponse): AppSettings {
     maxOutputTokens: response.maxOutputTokens,
     temperature: response.temperature,
     offlineMode: response.offlineMode,
+    performanceProfile: response.performanceProfile,
+    customContextTokens: response.customContextTokens,
+    customEmbeddingBatchSize: response.customEmbeddingBatchSize,
+    customGpuLayers: response.customGpuLayers,
   };
 }
 

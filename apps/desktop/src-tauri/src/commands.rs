@@ -16,14 +16,14 @@ use rust_rag_providers::{
     cancellation_token,
 };
 use rust_rag_retrieval::{
-    ConversationHistory, DocumentListOptions, EmbeddingProvider, FastEmbedProvider, IndexOutcome,
+    ConversationHistory, DocumentListOptions, EmbeddingProvider, EmbeddingRuntime, IndexOutcome,
     IndexingOptions, LocalEmbeddingModel, ModelDownloadProgress as EmbeddingDownloadProgress,
     SearchOptions, Store, delete_model_cache, download_model_with_progress, embedding_models,
     model_has_integrity_manifest, model_is_downloaded, verify_model_integrity,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sysinfo::{Disks, System};
+use sysinfo::System;
 use tauri::{AppHandle, Emitter, State};
 use tokio::runtime::Builder;
 use url::Url;
@@ -390,6 +390,18 @@ pub async fn save_settings(
     .await
     .map_err(|_| "settings storage worker failed".to_owned())??;
     *settings_lock(&state)? = settings.clone();
+    // Apply the persisted profile's embedding batch limit at runtime so the
+    // choice survives restarts and takes effect on the next embedding call.
+    let profile = settings.performance_profile()?;
+    let custom = settings.custom_performance();
+    let data_dir = state.data_dir.clone();
+    if let Ok(batch_size) = tauri::async_runtime::spawn_blocking(move || {
+        crate::hardware::embedding_batch_size_for_profile(&data_dir, profile, custom)
+    })
+    .await
+    {
+        state.set_embedding_batch_size(batch_size);
+    }
     let (api_key_configured, credential_store_error) =
         tauri::async_runtime::spawn_blocking(move || credential_status(provider))
             .await
@@ -847,6 +859,8 @@ pub async fn restore_workspace(
     let database_path = state.database_path.clone();
     let settings = settings_lock(&state)?.clone();
     let embedding_model = settings.embedding_kind()?;
+    let runtime = Arc::clone(&state.embedding_runtime);
+    let embedding_batch_size = state.embedding_batch_size();
     tauri::async_runtime::spawn_blocking(move || {
         restore_workspace_backup(
             &data_dir,
@@ -855,6 +869,10 @@ pub async fn restore_workspace(
             &workspace_id,
             &name,
             embedding_model,
+            SharedEmbedding {
+                runtime: runtime.as_ref(),
+                batch_size: embedding_batch_size,
+            },
         )
     })
     .await
@@ -937,12 +955,18 @@ pub async fn index_documents(
     let embedding_model = settings.embedding_kind()?;
     let data_dir = state.data_dir.clone();
     let database_path = state.database_path.clone();
+    let runtime = Arc::clone(&state.embedding_runtime);
+    let embedding_batch_size = state.embedding_batch_size();
     tauri::async_runtime::spawn_blocking(move || {
         index_documents_blocking(IndexDocumentsJob {
             app: &app,
             data_dir: &data_dir,
             database_path: &database_path,
             embedding_model,
+            embedding: SharedEmbedding {
+                runtime: runtime.as_ref(),
+                batch_size: embedding_batch_size,
+            },
             workspace_id: &workspace_id,
             request_id: &request_id,
             paths,
@@ -967,6 +991,8 @@ pub async fn reindex_workspace_document(
     let data_dir = state.data_dir.clone();
     let database_path = state.database_path.clone();
     let request_id = uuid_like_generation_id();
+    let runtime = Arc::clone(&state.embedding_runtime);
+    let embedding_batch_size = state.embedding_batch_size();
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open(&database_path).map_err(|error| error.to_string())?;
         let document = store
@@ -981,6 +1007,10 @@ pub async fn reindex_workspace_document(
             data_dir: &data_dir,
             database_path: &database_path,
             embedding_model,
+            embedding: SharedEmbedding {
+                runtime: runtime.as_ref(),
+                batch_size: embedding_batch_size,
+            },
             workspace_id: &workspace_id,
             request_id: &request_id,
             paths: vec![path],
@@ -1078,13 +1108,7 @@ pub async fn get_system_overview(state: State<'_, AppState>) -> Result<SystemOve
 
     let mut system = System::new_all();
     system.refresh_memory();
-    let disks = Disks::new_with_refreshed_list();
-    let available_disk_bytes = disks
-        .list()
-        .iter()
-        .filter(|disk| data_dir.starts_with(disk.mount_point()))
-        .max_by_key(|disk| disk.mount_point().components().count())
-        .map(|disk| disk.available_space());
+    let available_disk_bytes = crate::hardware::data_volume_space(&data_dir).1;
     let cpu_cores = std::thread::available_parallelism()
         .map(usize::from)
         .map_err(|_| "available CPU count could not be determined".to_owned())?;
@@ -1129,6 +1153,104 @@ pub async fn get_system_overview(state: State<'_, AppState>) -> Result<SystemOve
         ollama_error,
         installed_models,
     })
+}
+
+/// Detect CPU, memory, disk, and GPU information without elevated permissions.
+#[tauri::command]
+pub async fn get_hardware_profile(
+    state: State<'_, AppState>,
+) -> Result<crate::hardware::HardwareProfile, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::hardware::detect(&data_dir))
+        .await
+        .map_err(|_| "hardware detection worker failed".to_owned())
+}
+
+/// Detect hardware and return recommendations for a performance profile.
+#[tauri::command]
+pub async fn get_hardware_recommendations(
+    state: State<'_, AppState>,
+    performance_profile: Option<String>,
+    custom_performance: Option<crate::hardware::CustomPerformanceTuning>,
+) -> Result<crate::hardware::HardwareRecommendations, String> {
+    let profile = match performance_profile.as_deref() {
+        Some(value) => crate::hardware::PerformanceProfile::parse(value)?,
+        None => crate::hardware::PerformanceProfile::Balanced,
+    };
+    if let Some(custom) = custom_performance {
+        custom.validate()?;
+    }
+    let data_dir = state.data_dir.clone();
+    let recommendations = tauri::async_runtime::spawn_blocking(move || {
+        let detected = crate::hardware::detect(&data_dir);
+        crate::hardware::recommend(&detected, profile, custom_performance)
+    })
+    .await
+    .map_err(|_| "hardware recommendation worker failed".to_owned())??;
+    // Fetching recommendations is read-only on purpose: it must not change the
+    // active profile, batch size, or model. Applying a profile is a separate,
+    // explicit command.
+    Ok(recommendations)
+}
+
+/// Persist a performance profile and apply its runtime limits.
+///
+/// This never changes the provider or the generation model. Only the effective
+/// context budget, the embedding batch size, and the stored profile change.
+#[tauri::command]
+pub async fn apply_performance_profile(
+    state: State<'_, AppState>,
+    performance_profile: String,
+    custom_performance: Option<crate::hardware::CustomPerformanceTuning>,
+) -> Result<crate::hardware::HardwareRecommendations, String> {
+    let profile = crate::hardware::PerformanceProfile::parse(&performance_profile)?;
+    if let Some(custom) = custom_performance {
+        custom.validate()?;
+    }
+    let data_dir = state.data_dir.clone();
+    let recommendations = tauri::async_runtime::spawn_blocking(move || {
+        let detected = crate::hardware::detect(&data_dir);
+        crate::hardware::recommend(&detected, profile, custom_performance)
+    })
+    .await
+    .map_err(|_| "performance profile worker failed".to_owned())??;
+
+    let settings_path = state.settings_path.clone();
+    let batch_size = recommendations.recommended_embedding_batch_size;
+    let effective_context = recommendations.tuning.context_tokens;
+    let next = {
+        let guard = settings_lock(&state)?;
+        let mut next = guard.clone();
+        next.performance_profile = profile.as_str().to_owned();
+        next.custom_context_tokens = custom_performance.and_then(|custom| custom.context_tokens);
+        next.custom_embedding_batch_size =
+            custom_performance.and_then(|custom| custom.embedding_batch_size);
+        next.custom_gpu_layers = custom_performance.and_then(|custom| custom.gpu_layers);
+        // Apply the profile's effective context budget to the persisted setting.
+        next.context_token_budget = effective_context.clamp(256, 65_536);
+        next.validate()?;
+        next
+    };
+    let to_save = next.clone();
+    tauri::async_runtime::spawn_blocking(move || settings::save(&settings_path, &to_save))
+        .await
+        .map_err(|_| "settings storage worker failed".to_owned())??;
+    *settings_lock(&state)? = next;
+    // Only the resident provider's batch size changes; the model stays loaded.
+    state.set_embedding_batch_size(batch_size);
+    Ok(recommendations)
+}
+
+/// Release the idle embedding model to reclaim memory.
+///
+/// A model that is currently serving an embedding lease is never released, so
+/// active indexing, restore, and import jobs keep running to completion.
+#[tauri::command]
+pub async fn release_embedding_runtime(state: State<'_, AppState>) -> Result<bool, String> {
+    let runtime = Arc::clone(&state.embedding_runtime);
+    tauri::async_runtime::spawn_blocking(move || runtime.release())
+        .await
+        .map_err(|_| "embedding runtime release worker failed".to_owned())
 }
 
 #[tauri::command]
@@ -1293,6 +1415,8 @@ pub async fn select_embedding_model(
     next_settings.embedding_model = model_id;
     next_settings.validate()?;
     let saved_settings = next_settings.clone();
+    let runtime = Arc::clone(&state.embedding_runtime);
+    let embedding_batch_size = state.embedding_batch_size();
     tauri::async_runtime::spawn_blocking(move || {
         let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
         let documents = store.list_documents().map_err(|error| error.to_string())?;
@@ -1310,18 +1434,31 @@ pub async fn select_embedding_model(
                         .to_owned(),
                 );
             }
-            let mut provider = FastEmbedProvider::open(model, &cache_dir, 16)
+            // Re-embedding a whole index is the longest embedding operation, so
+            // it borrows the resident model instead of loading a second copy.
+            let mut lease = runtime
+                .acquire(model, &cache_dir, embedding_batch_size)
                 .map_err(|error| error.to_string())?;
-            store
-                .reindex_embeddings(&mut provider, 16)
-                .map_err(|error| error.to_string())?;
+            let reindexed = store
+                .reindex_embeddings(lease.provider(), embedding_batch_size)
+                .map_err(|error| error.to_string());
+            drop(lease);
+            reindexed?;
         } else {
-            FastEmbedProvider::open(model, &cache_dir, 16).map_err(|error| error.to_string())?;
+            // Still verify the newly selected model can be loaded once, so a
+            // broken cache is reported at selection time.
+            let lease = runtime
+                .acquire(model, &cache_dir, embedding_batch_size)
+                .map_err(|error| error.to_string())?;
+            drop(lease);
         }
         settings::save(&settings_path, &saved_settings)
     })
     .await
     .map_err(|_| "embedding model selection worker failed".to_owned())??;
+    // The selected model changed: drop the resident provider so the next
+    // operation loads the new model and the old weights are freed.
+    let _ = state.embedding_runtime.release();
     *settings_lock(&state)? = next_settings;
     Ok(())
 }
@@ -1342,6 +1479,7 @@ pub async fn delete_embedding_model_cache(
     }
     let database_path = state.database_path.clone();
     let cache_dir = state.data_dir.join("models");
+    let runtime = Arc::clone(&state.embedding_runtime);
     tauri::async_runtime::spawn_blocking(move || {
         let store = Store::open(database_path).map_err(|error| error.to_string())?;
         if store
@@ -1354,7 +1492,11 @@ pub async fn delete_embedding_model_cache(
                 "this model is used by the current index; reindex before deleting it".to_owned(),
             );
         }
-        delete_model_cache(model, &cache_dir).map_err(|error| error.to_string())
+        delete_model_cache(model, &cache_dir).map_err(|error| error.to_string())?;
+        // A resident provider may still point at the deleted cache files, so the
+        // cached model is invalidated and reloaded on the next embedding call.
+        let _ = runtime.release();
+        Ok(())
     })
     .await
     .map_err(|_| "embedding cache deletion worker failed".to_owned())?
@@ -1511,6 +1653,8 @@ pub async fn start_chat(
     };
     let app_handle = app.clone();
     let worker_generation_id = generation_id.clone();
+    let embedding_runtime = Arc::clone(&state.embedding_runtime);
+    let embedding_batch_size = state.embedding_batch_size();
     tauri::async_runtime::spawn_blocking(move || {
         let cancellation_observer = cancellation.clone();
         let outcome = run_chat(ChatGenerationJob {
@@ -1522,6 +1666,8 @@ pub async fn start_chat(
             history,
             provider,
             cancellation,
+            runtime: embedding_runtime,
+            embedding_batch_size,
         });
         if let Err(error) = outcome {
             let event = if cancellation_observer.is_cancelled() {
@@ -2052,6 +2198,11 @@ fn create_workspace_backup(
     result
 }
 
+/// Documents restored from a backup are embedded with the process-wide resident
+/// model, so the restore borrows the runtime's provider through this lazily
+/// created reference instead of loading a second copy.
+type RestoreProvider<'a> = &'a mut dyn EmbeddingProvider;
+
 fn restore_workspace_backup(
     data_dir: &Path,
     database_path: &Path,
@@ -2059,49 +2210,59 @@ fn restore_workspace_backup(
     workspace_id: &str,
     workspace_name: &str,
     embedding_model: LocalEmbeddingModel,
+    embedding: SharedEmbedding<'_>,
 ) -> Result<WorkspaceSummary, String> {
     let manifest = validate_workspace_backup(archive_path)?;
-    restore_workspace_backup_with_provider(
+    if manifest.documents.is_empty() {
+        return restore_workspace_backup_with_provider(
+            data_dir,
+            database_path,
+            archive_path,
+            workspace_id,
+            workspace_name,
+            manifest,
+            || Ok(None),
+        );
+    }
+
+    // Fail before touching the filesystem or the resident model when the model
+    // needed to re-embed the restored documents is missing or damaged.
+    let model_dir = data_dir.join("models");
+    let downloaded = model_is_downloaded(embedding_model, &model_dir).map_err(|e| e.to_string())?;
+    let integrity =
+        verify_model_integrity(embedding_model, &model_dir).map_err(|e| e.to_string())?;
+    if !downloaded || !integrity {
+        return Err(format!(
+            "embedding model {} is missing or failed its integrity check; download and verify it before restoring documents",
+            embedding_model.id()
+        ));
+    }
+
+    let mut lease = embedding
+        .runtime
+        .acquire(embedding_model, &model_dir, embedding.batch_size)
+        .map_err(|error| error.to_string())?;
+    let result = restore_workspace_backup_with_provider(
         data_dir,
         database_path,
         archive_path,
         workspace_id,
         workspace_name,
-        manifest.clone(),
-        || {
-            if manifest.documents.is_empty() {
-                return Ok(None);
-            }
-            let model_dir = data_dir.join("models");
-            let downloaded =
-                model_is_downloaded(embedding_model, &model_dir).map_err(|e| e.to_string())?;
-            let integrity =
-                verify_model_integrity(embedding_model, &model_dir).map_err(|e| e.to_string())?;
-            if !downloaded || !integrity {
-                return Err(format!(
-                    "embedding model {} is missing or failed its integrity check; download and verify it before restoring documents",
-                    embedding_model.id()
-                ));
-            }
-            FastEmbedProvider::open(
-                embedding_model,
-                &model_dir,
-                IndexingOptions::default().batch_size,
-            )
-            .map(|provider| Some(Box::new(provider) as Box<dyn EmbeddingProvider>))
-            .map_err(|error| error.to_string())
-        },
-    )
+        manifest,
+        || Ok(Some(lease.provider() as &mut dyn EmbeddingProvider)),
+    );
+    drop(lease);
+    result
 }
 
-fn restore_workspace_backup_with_provider(
+fn restore_workspace_backup_with_provider<'a>(
     data_dir: &Path,
     database_path: &Path,
     archive_path: &Path,
     workspace_id: &str,
     workspace_name: &str,
     manifest: WorkspaceBackupManifest,
-    create_provider: impl FnOnce() -> Result<Option<Box<dyn EmbeddingProvider>>, String>,
+    create_provider: impl FnOnce() -> Result<Option<RestoreProvider<'a>>, String>,
 ) -> Result<WorkspaceSummary, String> {
     let mut archive = ZipArchive::new(
         fs::File::open(archive_path)
@@ -2518,11 +2679,21 @@ fn hash_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Resident embedding runtime paired with the hardware-bounded batch size that
+/// must be applied to it.
+#[derive(Clone, Copy)]
+struct SharedEmbedding<'a> {
+    runtime: &'a EmbeddingRuntime,
+    batch_size: usize,
+}
+
 struct IndexDocumentsJob<'a> {
     app: &'a AppHandle,
     data_dir: &'a Path,
     database_path: &'a Path,
     embedding_model: LocalEmbeddingModel,
+    /// Process-wide embedding runtime; one model stays resident across imports.
+    embedding: SharedEmbedding<'a>,
     workspace_id: &'a str,
     request_id: &'a str,
     paths: Vec<PathBuf>,
@@ -2535,18 +2706,22 @@ fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileR
         data_dir,
         database_path,
         embedding_model,
+        embedding,
         workspace_id,
         request_id,
         paths,
         reindex,
     } = job;
     let total = paths.len();
-    let mut provider = FastEmbedProvider::open(
-        embedding_model,
-        &data_dir.join("models"),
-        IndexingOptions::default().batch_size,
-    )
-    .map_err(|error| error.to_string())?;
+    let mut lease = embedding
+        .runtime
+        .acquire(
+            embedding_model,
+            &data_dir.join("models"),
+            embedding.batch_size,
+        )
+        .map_err(|error| error.to_string())?;
+    let provider = lease.provider();
     let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
     let mut results = Vec::with_capacity(total);
 
@@ -2578,7 +2753,7 @@ fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileR
             let outcome = store
                 .index_document_in_workspace(
                     &document,
-                    &mut provider,
+                    provider,
                     IndexingOptions {
                         reindex,
                         ..IndexingOptions::default()
@@ -2628,6 +2803,8 @@ fn index_documents_blocking(job: IndexDocumentsJob<'_>) -> Result<Vec<IndexFileR
         )?;
         results.push(result);
     }
+    // Release the shared model only after every document has been embedded.
+    drop(lease);
     Ok(results)
 }
 
@@ -2676,6 +2853,10 @@ struct ChatGenerationJob<'a> {
     history: Vec<ChatTurn>,
     provider: Box<dyn LlmProvider>,
     cancellation: rust_rag_providers::CancellationToken,
+    /// Process-wide embedding runtime shared with indexing and restore.
+    runtime: Arc<EmbeddingRuntime>,
+    /// Hardware-bounded batch size handed to the resident provider.
+    embedding_batch_size: usize,
 }
 
 fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
@@ -2688,19 +2869,19 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
         history,
         provider,
         cancellation,
+        runtime,
+        embedding_batch_size,
     } = job;
-    let runtime = Builder::new_current_thread()
+    let runtime_builder = Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "chat runtime could not be started".to_owned())?;
-    runtime.block_on(async move {
+    runtime_builder.block_on(async move {
         let embedding_model = settings.embedding_kind()?;
-        let mut embedding_provider = FastEmbedProvider::open(
-            embedding_model,
-            &data_dir.join("models"),
-            IndexingOptions::default().batch_size,
-        )
-        .map_err(|error| error.to_string())?;
+        let model_dir = data_dir.join("models");
+        let mut lease = runtime
+            .acquire(embedding_model, &model_dir, embedding_batch_size)
+            .map_err(|error| error.to_string())?;
         let mut store = Store::open(database_path).map_err(|error| error.to_string())?;
         let options = RagOptions {
             retrieval: SearchOptions {
@@ -2718,17 +2899,22 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
                 temperature: settings.temperature,
             },
         };
-        let mut stream = match answer_stream(
+        // Retrieval happens before `answer_stream` returns, so the shared model
+        // is released as soon as the stream is created: streaming generation
+        // must not hold the embedding lock, otherwise a concurrent import or a
+        // cached-model release would block for the whole answer.
+        let stream = answer_stream(
             &store,
-            &mut embedding_provider,
+            lease.provider(),
             provider.as_ref(),
             &request.question,
             &history,
             &options,
             cancellation.clone(),
         )
-        .await
-        {
+        .await;
+        drop(lease);
+        let mut stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
                 let cancelled = cancellation.is_cancelled();
@@ -3099,6 +3285,7 @@ mod tests {
             let restored_database = directory.join("restored.sqlite3");
             let manifest =
                 validate_workspace_backup(&archive_path).expect("backup should validate");
+            let mut mock_embedding = MockWorkspaceEmbedding;
             let restored = restore_workspace_backup_with_provider(
                 &directory.join("restore-data"),
                 &restored_database,
@@ -3106,7 +3293,7 @@ mod tests {
                 "restored-1",
                 "Restored research",
                 manifest,
-                || Ok(Some(Box::new(MockWorkspaceEmbedding))),
+                || Ok(Some(&mut mock_embedding as &mut dyn EmbeddingProvider)),
             )
             .expect("workspace should restore using the deterministic test embedding");
             assert_eq!(restored.name, "Restored research");
@@ -3238,5 +3425,106 @@ mod tests {
         assert_eq!(tags.models[0].details.parameter_size, "1.7B");
         assert_eq!(tags.models[0].details.quantization_level, "Q4_K_M");
         assert_eq!(tags.models[0].size, 1200);
+    }
+
+    #[test]
+    fn app_state_shares_one_embedding_runtime_and_bounds_the_batch_size() {
+        let directory =
+            std::env::temp_dir().join(format!("rust-rag-state-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).expect("test directory should be created");
+        let state = AppState::new(directory.clone(), DesktopSettings::default());
+
+        // Startup detection supplies a usable, hardware-bounded batch size.
+        assert!(
+            (1..=crate::hardware::MAX_EMBEDDING_BATCH_SIZE).contains(&state.embedding_batch_size())
+        );
+        // A zero or missing value can never reach the provider.
+        state.set_embedding_batch_size(0);
+        assert_eq!(state.embedding_batch_size(), 1);
+        state.set_embedding_batch_size(8);
+        assert_eq!(state.embedding_batch_size(), 8);
+
+        // Every command clones the same runtime, so one model stays resident and
+        // no weights are loaded until the first embedding operation runs.
+        let shared = Arc::clone(&state.embedding_runtime);
+        assert!(Arc::ptr_eq(&shared, &state.embedding_runtime));
+        assert!(!shared.is_loaded());
+        assert_eq!(shared.initialization_count(), 0);
+        assert!(!shared.release());
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn hardware_batch_size_never_exceeds_the_supported_range() {
+        use crate::hardware::{
+            CpuInfo, DiskInfo, HardwareProfile, MemoryInfo, PerformanceProfile,
+            embedding_batch_size_for,
+        };
+
+        let profile = |total: Option<u64>| HardwareProfile {
+            cpu: CpuInfo {
+                architecture: "x86_64".to_owned(),
+                brand: Some("Mock CPU".to_owned()),
+                logical_cores: Some(8),
+                physical_cores: Some(4),
+            },
+            memory: MemoryInfo {
+                total_bytes: total,
+                available_bytes: total,
+            },
+            disk: DiskInfo {
+                total_bytes: Some(512 * 1024 * 1024 * 1024),
+                available_bytes: Some(256 * 1024 * 1024 * 1024),
+            },
+            gpus: Vec::new(),
+            detection_notes: Vec::new(),
+        };
+
+        // Unknown memory stays conservative, roomy memory reaches the ceiling and
+        // both stay inside the bounds the provider and the UI accept.
+        let unknown = embedding_batch_size_for(&profile(None), PerformanceProfile::Balanced)
+            .expect("unknown memory should still produce a batch size");
+        let roomy = embedding_batch_size_for(
+            &profile(Some(64 * 1024 * 1024 * 1024)),
+            PerformanceProfile::Balanced,
+        )
+        .expect("roomy memory should produce a batch size");
+        assert_eq!(unknown, 4);
+        assert!((1..=crate::hardware::MAX_EMBEDDING_BATCH_SIZE).contains(&roomy));
+        assert!(roomy > unknown);
+    }
+
+    #[test]
+    fn saved_performance_profile_drives_startup_batch_size() {
+        let directory =
+            std::env::temp_dir().join(format!("rust-rag-profile-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).expect("test directory should be created");
+
+        // A custom batch override persisted before restart must be applied at
+        // startup instead of the default profile.
+        let custom = DesktopSettings {
+            performance_profile: "custom".to_owned(),
+            custom_embedding_batch_size: Some(2),
+            ..DesktopSettings::default()
+        };
+        let state = AppState::new(directory.clone(), custom);
+        assert_eq!(state.embedding_batch_size(), 2);
+        // The runtime has not loaded weights, so releasing is a safe no-op that
+        // never touches active jobs.
+        assert!(!state.embedding_runtime.release());
+
+        // An unreadable profile falls back to a bounded batch size, not a panic.
+        let invalid = DesktopSettings {
+            performance_profile: "turbo".to_owned(),
+            ..DesktopSettings::default()
+        };
+        let fallback = AppState::new(directory.clone(), invalid);
+        assert!(
+            (1..=crate::hardware::MAX_EMBEDDING_BATCH_SIZE)
+                .contains(&fallback.embedding_batch_size())
+        );
+
+        let _ = fs::remove_dir_all(&directory);
     }
 }

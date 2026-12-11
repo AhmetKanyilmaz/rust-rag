@@ -143,7 +143,9 @@ tokenizer, so leave a safety margin for model-specific tokenization. Set
   avoids loading the entire corpus into RAM but is linear in the number of
   chunks; an approximate nearest-neighbor index may be needed for large corpora.
 - The default embedding batch size is 16. Indexing batch size is configurable
-  with `--batch-size`.
+  with `--batch-size`. The desktop app derives a hardware-bounded batch size
+  from the saved performance profile and re-tunes the resident provider without
+  reloading weights.
 - The default automated tests use deterministic mock providers. Phase 5 also
   ran a small live CPU-only Ollama/E5 smoke test; its synthetic results are
   documented in [BENCHMARKS.md](BENCHMARKS.md) and do not establish broad model
@@ -200,6 +202,22 @@ The Tauri UI keeps API keys in the operating-system credential store and
 discloses remote provider use before network requests. There is no shell
 permission, telemetry, automatic model download, or remote fallback. The
 first-run wizard offers local Ollama or an explicitly selected external API.
+
+### Hardware-aware performance settings
+
+The Settings page shows the detected CPU, system memory, GPU/VRAM, and disk
+space, and reports unreadable values as unknown instead of guessing. The
+Economy, Balanced, Performance, and Custom profiles persist in
+`settings.json`; applying a profile stores it, applies its effective context
+budget and embedding batch size, and keeps the choice after restart. Custom
+context, batch, and GPU-layer overrides are validated on both the frontend and
+backend. Fetching hardware recommendations is read-only and never changes the
+active profile, context budget, or model. The panel classifies each recommended
+Qwen3 model as GPU, Hybrid, CPU-only, Insufficient, or Unknown with estimated
+memory and a recommended context size, warns when GPU acceleration is not
+guaranteed, and warns when free disk space is low. An idle embedding model can
+be released to reclaim memory; a model serving an active indexing or import job
+is never released, so cancellation and in-flight work are preserved.
 
 ## Persistent desktop workspaces
 

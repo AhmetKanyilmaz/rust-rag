@@ -119,6 +119,31 @@ describe("desktop bridge", () => {
     });
   });
 
+  it("applies a performance profile and releases the idle embedding runtime", async () => {
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === "apply_performance_profile") {
+        return { tuning: { profile: "custom" } };
+      }
+      if (command === "release_embedding_runtime") return true;
+      return undefined;
+    });
+    const { bridge } = await import("./bridge");
+
+    const applied = await bridge.applyPerformanceProfile("custom", {
+      contextTokens: 2048,
+      embeddingBatchSize: 4,
+    });
+    const released = await bridge.releaseEmbeddingRuntime();
+
+    expect(applied).toEqual({ tuning: { profile: "custom" } });
+    expect(released).toBe(true);
+    expect(mocks.invoke).toHaveBeenCalledWith("apply_performance_profile", {
+      performanceProfile: "custom",
+      customPerformance: { contextTokens: 2048, embeddingBatchSize: 4 },
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith("release_embedding_runtime");
+  });
+
   it("labels browser preview and never returns a mock answer", async () => {
     mocks.isTauri.mockReturnValue(false);
     vi.stubEnv("VITE_PREVIEW_MODE", "true");

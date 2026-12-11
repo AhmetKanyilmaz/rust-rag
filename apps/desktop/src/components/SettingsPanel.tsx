@@ -1,10 +1,14 @@
 import { useState } from "react";
 import { Check, KeyRound, Link2, Save, ShieldCheck, WifiOff } from "lucide-react";
 
+import { PerformancePanel } from "./PerformancePanel";
 import { providerLabel, translate } from "../lib/i18n";
 import type {
   AppSettings,
+  CustomPerformanceTuning,
   EmbeddingModelStatus,
+  HardwareRecommendations,
+  PerformanceProfile,
   ProviderId,
   ProviderStatus,
   SettingsResponse,
@@ -15,6 +19,7 @@ type Props = {
   settingsResponse: SettingsResponse | null;
   models: EmbeddingModelStatus[];
   providerStatus: ProviderStatus | null;
+  hardware: HardwareRecommendations | null;
   saveError: string | null;
   saving: boolean;
   previewMode: boolean;
@@ -22,6 +27,11 @@ type Props = {
   onSave: (settings: AppSettings, apiKey?: string) => Promise<void>;
   onRemoveApiKey: () => Promise<void>;
   onCheckProvider: (confirmRemote: boolean) => Promise<void>;
+  onApplyProfile: (
+    profile: PerformanceProfile,
+    custom?: CustomPerformanceTuning,
+  ) => Promise<void>;
+  onReleaseModels: () => Promise<boolean>;
   onThemeToggle: () => void;
   isDark: boolean;
 };
@@ -39,6 +49,7 @@ export function SettingsPanel({
   settingsResponse,
   models,
   providerStatus,
+  hardware,
   saveError,
   saving,
   previewMode,
@@ -46,6 +57,8 @@ export function SettingsPanel({
   onSave,
   onRemoveApiKey,
   onCheckProvider,
+  onApplyProfile,
+  onReleaseModels,
   onThemeToggle,
   isDark,
 }: Props) {
@@ -233,6 +246,13 @@ export function SettingsPanel({
             <p className="privacy-disclosure">{t("remoteDisclosure")}</p>
           )}
         </section>
+
+        <PerformancePanel
+          settings={settings}
+          recommendations={hardware}
+          onApplyProfile={onApplyProfile}
+          onReleaseModels={onReleaseModels}
+        />
 
         <section className="settings-card">
           <div className="settings-card-heading">

@@ -17,6 +17,10 @@ const settings: AppSettings = {
   maxOutputTokens: 512,
   temperature: 0.2,
   offlineMode: true,
+  performanceProfile: "balanced",
+  customContextTokens: null,
+  customEmbeddingBatchSize: null,
+  customGpuLayers: null,
 };
 
 describe("SettingsPanel", () => {
@@ -27,6 +31,7 @@ describe("SettingsPanel", () => {
         settingsResponse={null}
         models={[]}
         providerStatus={null}
+        hardware={null}
         saveError="Credential storage is unavailable."
         saving={false}
         previewMode={false}
@@ -34,6 +39,8 @@ describe("SettingsPanel", () => {
         onSave={vi.fn()}
         onRemoveApiKey={vi.fn()}
         onCheckProvider={vi.fn()}
+        onApplyProfile={vi.fn()}
+        onReleaseModels={vi.fn()}
         onThemeToggle={vi.fn()}
         isDark
       />,

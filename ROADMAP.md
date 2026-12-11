@@ -134,6 +134,117 @@ implementation; model files are never downloaded automatically.
   1 model-dependent test ignored), and `git diff --check`; reclaim build-artifact
   disk space before running validation.
 
+## Phase 9 — Hardware-aware performance tuning
+
+### Phase 9.1 — Hardware detection and model recommendations
+
+- [x] Add cross-platform hardware detection for total/available system memory,
+  CPU architecture and logical/physical cores, and available disk space.
+- [x] Detect GPU vendor, name, and VRAM where the platform exposes it reliably
+  (Linux `nvidia-smi` plus PCI sysfs for AMD/Intel, Windows WMI, Apple Silicon
+  unified memory); leave unreadable values as unknown and fall back to CPU-only.
+- [x] Add hardware-aware Qwen3 1.7B/4B/8B (Q4_K_M) recommendations that account
+  for weights, context memory, system memory, and available VRAM, distinguishing
+  CPU, GPU, and hybrid inference without guaranteeing GPU acceleration.
+- [x] Define Economy, Balanced, Performance, and Custom performance profiles with
+  validated custom overrides and memory-budgeted embedding batch sizes.
+- [x] Expose hardware profiles and recommendations through typed Tauri IPC
+  (`get_hardware_profile`, `get_hardware_recommendations`) and typed frontend
+  bridge bindings; reuse the existing `sysinfo`/model-management code.
+- [x] Add targeted unit tests with mock hardware profiles (CPU-only, discrete GPU,
+  small VRAM/hybrid, unified memory, unknown memory, profile and input
+  validation, batch bounds, Linux probe parsing); no models are downloaded and
+  no administrator permissions are required.
+
+### Phase 9.2 — Retrieval and context assembly performance
+
+- [x] Compute similarity directly from stored little-endian embedding blobs
+  instead of decoding a `Vec<f32>` per scanned chunk, skip rejected rows before
+  allocating identifiers, short-circuit zero candidate limits, and keep the
+  deterministic chunk-identifier tie-break at the heap cut-off.
+- [x] Load semantic candidates with one batched `IN` query instead of one
+  `SELECT` per candidate, preserving the existing ranking and result fields.
+- [x] Assemble prompt context in linear time: track the encoded evidence array
+  length incrementally, skip duplicate chunk evidence, and build the retained
+  history prefix once instead of re-serializing the whole prompt per candidate.
+- [x] Add a reusable, hardware-bounded embedding runtime with single-flight
+  initialization, serialized inference, idle release, and batch re-tuning
+  without reloading model weights; the cache never downloads weights.
+- [x] Add a deterministic in-process retrieval performance harness (synthetic
+  corpus, latency percentiles, peak RSS, database size) that is `#[ignore]`d by
+  default and requires no model download.
+- [x] Validate Phase 9.2 with `cargo check --workspace`, Clippy with
+  `-D warnings` for the application and retrieval crates, application and
+  retrieval tests (39 passed, 2 ignored), one manual harness run (4000 chunks,
+  20 searches, ~21 ms median search latency in an unoptimized debug build), and
+  `git diff --check`.
+- [x] Reuse the embedding runtime in the desktop Tauri commands so one model
+  stays resident per process: indexing, document reindexing, chat retrieval,
+  workspace restore, and embedding-model switching all borrow the shared
+  provider through an exclusive lease instead of opening one per operation.
+- [x] Apply existing hardware-aware batch settings: startup detection seeds the
+  batch size once, hardware recommendation requests refresh it for the chosen
+  performance profile, and the resident provider is re-tuned without reloading
+  weights; zero or missing values fall back to the safe minimum.
+- [x] Handle model changes and cache invalidation safely: selecting another
+  embedding model releases the resident provider after reindexing, deleting a
+  non-indexed model cache releases it too, failed loads never leave a cached
+  model behind, and a lease cannot be invalidated while in use.
+- [x] Preserve concurrency and cancellation behaviour: leases serialize
+  inference but are dropped before answer streaming starts, so a chat turn never
+  blocks imports or cache release for the length of the answer, and the existing
+  cancellation token, job registry, and per-workspace search filters are
+  unchanged.
+- [x] Add targeted integration tests: desktop runtime sharing and batch-size
+  bounds, hardware batch-size bounds for unknown and roomy memory, plus
+  model-free retrieval runtime tests for failed-load cache invalidation and
+  invalid batch rejection.
+- [x] Finalize Phase 9.2 validation with `cargo clippy --all-targets -D warnings`
+  for the desktop, retrieval, and application crates, desktop unit tests (24
+  passed), retrieval unit and integration tests (27 passed, 2 model-dependent
+  or manual tests ignored), `cargo fmt --check`, and `git diff --check`; the
+  manual performance harness was not re-run.
+
+### Phase 9.3 — Performance settings UI and integration
+
+- [x] Add a performance settings panel that shows detected CPU architecture,
+  brand, and cores, total/available system memory, GPU vendor/name/VRAM (or
+  unified memory), and total/available disk space; unreadable values are shown
+  as unknown instead of placeholders that imply a measurement.
+- [x] Offer Economy, Balanced, Performance, and Custom profiles with Turkish and
+  English labels inside the existing settings cards, reusing current styles.
+  Custom context (512–32768 tokens), embedding batch (1–64), and GPU layer
+  (0–256) inputs are validated before applying.
+- [x] Persist the selected profile and custom overrides in desktop settings and
+  restore them on startup: `AppState::new` resolves the embedding batch size
+  from the saved profile (invalid profiles fall back to Balanced), and
+  `save_settings` re-applies the bounded batch size to the resident provider.
+- [x] Add `apply_performance_profile`, which validates overrides, persists the
+  profile, applies the effective context budget and embedding batch size, and
+  never changes the provider or generation model. Hardware recommendation
+  requests are now read-only and no longer mutate active settings.
+- [x] Add `release_embedding_runtime` to release an idle embedding model; an
+  active lease is never released, so indexing, import, restore, and
+  cancellation behaviour is unchanged.
+- [x] Display GPU, Hybrid, CPU-only, Insufficient, and Unknown compatibility
+  classifications with estimated model memory, recommended context size,
+  per-classification explanations, an explicit "GPU acceleration is never
+  guaranteed" notice, and a low-disk warning below 2 GiB of free space.
+- [x] Add targeted frontend tests for unknown hardware values, low-disk warning,
+  named and custom profile application, custom range rejection, idle model
+  release, Turkish localization, and the new bridge commands.
+- [x] Add targeted backend tests for settings persistence across reload, invalid
+  profile/override rejection, startup batch-size restoration from a saved custom
+  profile, fallback for an invalid profile, and safe runtime release.
+- [x] Phase 9.3 validation: frontend typecheck, lint, and all 18 Vitest tests
+  passed. Rust `cargo fmt --check`, `cargo check -p rust-rag-desktop --tests`,
+  and Clippy with `-D warnings` passed; desktop unit tests passed 27 tests
+  (0 failed) after pointing `ORT_LIB_LOCATION` at the cached ONNX Runtime
+  library. A separate offline target directory on the roomy `/tmp` volume was
+  used because the root filesystem had ~1.2 GB free and no cached `deps`. See
+  TESTING.md. No release build, model download, benchmark, commit, or push was
+  performed.
+
 ## Ongoing acceptance criteria
 
 - No mandatory cloud services, telemetry, paid dependencies, or hardcoded

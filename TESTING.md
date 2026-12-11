@@ -239,3 +239,44 @@ end-to-end flow with external networking disabled. Measured timings, memory,
 model sizes, exact answer checks, and limitations are recorded in
 [BENCHMARKS.md](BENCHMARKS.md). These small fixtures are functional smoke tests,
 not a broad quality or performance benchmark.
+
+## Phase 9.3 performance settings coverage
+
+Frontend checks, run from the repository root:
+
+```sh
+npm --prefix apps/desktop run typecheck
+npm --prefix apps/desktop run lint
+npm --prefix apps/desktop test
+```
+
+Typecheck and lint passed, and the full Vitest suite passed 18 tests across 7
+files. New coverage:
+
+- `PerformancePanel.test.tsx` verifies that unreadable memory, VRAM, and GPU
+  values render as "Unknown", that low disk space raises a warning, that named
+  profiles and validated custom overrides reach the apply callback, that
+  out-of-range custom values are rejected without applying, that an idle
+  embedding model can be released, and that Turkish labels and messages render.
+- `bridge.test.ts` verifies the `apply_performance_profile` and
+  `release_embedding_runtime` IPC payloads.
+
+Rust checks for the desktop crate used a separate offline target directory on
+the roomy `/tmp` volume because the root filesystem had about 1.2 GB free and no
+cached `deps`:
+
+```sh
+cargo fmt --all -- --check
+CARGO_TARGET_DIR=/tmp/rr-target CARGO_NET_OFFLINE=true cargo check -p rust-rag-desktop --tests
+CARGO_TARGET_DIR=/tmp/rr-target CARGO_NET_OFFLINE=true cargo clippy -p rust-rag-desktop --all-targets -- -D warnings
+CARGO_TARGET_DIR=/tmp/rr-target CARGO_NET_OFFLINE=true cargo test -p rust-rag-desktop --lib
+```
+
+`cargo fmt`, `cargo check`, and Clippy with `-D warnings` passed. The first
+desktop unit-test link attempt in the clean target could not find the ONNX
+Runtime library that `fastembed` resolves from `~/.cache/ort.pyke.io`; rerunning
+with `ORT_LIB_LOCATION` pointing at the cached `libonnxruntime.a` linked
+successfully. `cargo test -p rust-rag-desktop --lib` then passed 27 tests
+(0 failed, 0 ignored), including the new settings persistence, invalid-override
+rejection, and startup batch-size restoration tests. Release builds, model
+downloads, benchmarks, commits, and pushes were not run.

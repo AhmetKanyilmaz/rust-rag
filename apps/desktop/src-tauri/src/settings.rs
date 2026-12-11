@@ -8,6 +8,8 @@ use rust_rag_retrieval::LocalEmbeddingModel;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::hardware::{CustomPerformanceTuning, PerformanceProfile};
+
 const KEYRING_SERVICE: &str = "org.rust-rag.desktop";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +28,12 @@ pub struct DesktopSettings {
     pub max_output_tokens: usize,
     pub temperature: f32,
     pub offline_mode: bool,
+    /// Persisted performance profile; keeps runtime tuning across restarts.
+    pub performance_profile: String,
+    /// Validated custom overrides, only applied for the custom profile.
+    pub custom_context_tokens: Option<usize>,
+    pub custom_embedding_batch_size: Option<usize>,
+    pub custom_gpu_layers: Option<u32>,
 }
 
 impl Default for DesktopSettings {
@@ -43,6 +51,10 @@ impl Default for DesktopSettings {
             max_output_tokens: 512,
             temperature: 0.2,
             offline_mode: true,
+            performance_profile: "balanced".to_owned(),
+            custom_context_tokens: None,
+            custom_embedding_batch_size: None,
+            custom_gpu_layers: None,
         }
     }
 }
@@ -65,6 +77,26 @@ impl DesktopSettings {
         LocalEmbeddingModel::from_str(&self.embedding_model).map_err(|error| error.to_string())
     }
 
+    /// Parse the persisted performance profile.
+    pub fn performance_profile(&self) -> Result<PerformanceProfile, String> {
+        PerformanceProfile::parse(&self.performance_profile)
+    }
+
+    /// Collect the stored custom overrides, if any were saved.
+    pub fn custom_performance(&self) -> Option<CustomPerformanceTuning> {
+        if self.custom_context_tokens.is_none()
+            && self.custom_embedding_batch_size.is_none()
+            && self.custom_gpu_layers.is_none()
+        {
+            return None;
+        }
+        Some(CustomPerformanceTuning {
+            context_tokens: self.custom_context_tokens,
+            embedding_batch_size: self.custom_embedding_batch_size,
+            gpu_layers: self.custom_gpu_layers,
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(self.locale.as_str(), "en" | "tr") {
             return Err("language must be English or Turkish".to_owned());
@@ -75,6 +107,10 @@ impl DesktopSettings {
         }
         validate_endpoint(&self.endpoint)?;
         self.embedding_kind()?;
+        self.performance_profile()?;
+        if let Some(custom) = self.custom_performance() {
+            custom.validate()?;
+        }
         if !(1..=50).contains(&self.top_k) {
             return Err("top-k must be between 1 and 50".to_owned());
         }
@@ -237,5 +273,67 @@ mod tests {
             ..DesktopSettings::default()
         };
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn performance_profile_and_custom_overrides_persist_across_reload() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock should be after the epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "rust-rag-settings-profile-{}-{unique}",
+            std::process::id()
+        ));
+        let path = directory.join("settings.json");
+        let saved = DesktopSettings {
+            performance_profile: "custom".to_owned(),
+            custom_context_tokens: Some(2_048),
+            custom_embedding_batch_size: Some(4),
+            custom_gpu_layers: Some(12),
+            ..DesktopSettings::default()
+        };
+        assert!(saved.validate().is_ok());
+        save(&path, &saved).expect("settings should save");
+
+        // Reloading simulates an application restart.
+        let reloaded = load(&path).expect("settings should load");
+        assert_eq!(
+            reloaded.performance_profile(),
+            Ok(PerformanceProfile::Custom)
+        );
+        assert_eq!(
+            reloaded.custom_performance(),
+            Some(CustomPerformanceTuning {
+                context_tokens: Some(2_048),
+                embedding_batch_size: Some(4),
+                gpu_layers: Some(12),
+            })
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn invalid_performance_profile_and_overrides_are_rejected() {
+        let unknown_profile = DesktopSettings {
+            performance_profile: "turbo".to_owned(),
+            ..DesktopSettings::default()
+        };
+        assert!(unknown_profile.validate().is_err());
+
+        let bad_context = DesktopSettings {
+            performance_profile: "custom".to_owned(),
+            custom_context_tokens: Some(1),
+            ..DesktopSettings::default()
+        };
+        assert!(bad_context.validate().is_err());
+
+        let bad_batch = DesktopSettings {
+            performance_profile: "custom".to_owned(),
+            custom_embedding_batch_size: Some(0),
+            ..DesktopSettings::default()
+        };
+        assert!(bad_batch.validate().is_err());
     }
 }

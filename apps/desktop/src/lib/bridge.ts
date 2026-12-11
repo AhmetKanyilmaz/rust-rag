@@ -8,13 +8,17 @@ import type {
   ChatRequest,
   ConversationMessage,
   ConversationSummary,
+  CustomPerformanceTuning,
   DocumentChunkPreview,
   EmbeddingModelStatus,
+  HardwareProfile,
+  HardwareRecommendations,
   IndexFileResult,
   IndexProgress,
   IndexedDocument,
   LocalModelInfo,
   ModelDownloadEvent,
+  PerformanceProfile,
   ProviderStatus,
   SettingsResponse,
   SystemOverview,
@@ -37,6 +41,10 @@ const browserSettings: AppSettings = {
   maxOutputTokens: 512,
   temperature: 0.2,
   offlineMode: true,
+  performanceProfile: "balanced",
+  customContextTokens: null,
+  customEmbeddingBatchSize: null,
+  customGpuLayers: null,
 };
 
 let previewSettings = { ...browserSettings };
@@ -218,6 +226,46 @@ export const bridge = {
     if (isPreview) return null;
     requireTauri();
     return invoke<SystemOverview>("get_system_overview");
+  },
+
+  async getHardwareProfile(): Promise<HardwareProfile | null> {
+    if (isPreview) return null;
+    requireTauri();
+    return invoke<HardwareProfile>("get_hardware_profile");
+  },
+
+  async getHardwareRecommendations(
+    performanceProfile: PerformanceProfile = "balanced",
+    customPerformance?: CustomPerformanceTuning,
+  ): Promise<HardwareRecommendations | null> {
+    if (isPreview) return null;
+    requireTauri();
+    return invoke<HardwareRecommendations>("get_hardware_recommendations", {
+      performanceProfile,
+      customPerformance: customPerformance ?? null,
+    });
+  },
+
+  async applyPerformanceProfile(
+    performanceProfile: PerformanceProfile,
+    customPerformance?: CustomPerformanceTuning,
+  ): Promise<HardwareRecommendations> {
+    if (isPreview) {
+      throw new Error(
+        "Performance profiles need the desktop Rust backend; browser preview never applies them.",
+      );
+    }
+    requireTauri();
+    return invoke<HardwareRecommendations>("apply_performance_profile", {
+      performanceProfile,
+      customPerformance: customPerformance ?? null,
+    });
+  },
+
+  async releaseEmbeddingRuntime(): Promise<boolean> {
+    if (isPreview) return false;
+    requireTauri();
+    return invoke<boolean>("release_embedding_runtime");
   },
 
   async listLocalModels(): Promise<LocalModelInfo[]> {

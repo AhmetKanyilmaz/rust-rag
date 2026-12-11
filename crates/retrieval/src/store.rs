@@ -387,10 +387,18 @@ impl Store {
         let semantic =
             self.semantic_candidates(&query_embedding, candidate_limit, &options.filter)?;
         let lexical = self.lexical_candidates(query, candidate_limit, &options.filter)?;
-        let mut results = HashMap::<String, SearchResult>::new();
+        // One query loads every semantic candidate instead of one query per
+        // candidate; the result map is keyed by chunk ID so ranking is unchanged.
+        let mut loaded =
+            self.load_search_results(semantic.iter().map(|(chunk_id, _)| chunk_id.as_str()))?;
+        let mut results = HashMap::with_capacity(semantic.len() + lexical.len());
 
         for (rank, (chunk_id, _similarity)) in semantic.into_iter().enumerate() {
-            let mut result = self.load_search_result(&chunk_id)?;
+            let mut result = loaded
+                .remove(&chunk_id)
+                .ok_or(RetrievalError::InvalidInput(
+                    "index entry disappeared while constructing search results",
+                ))?;
             result.semantic_rank = Some(rank + 1);
             results.insert(chunk_id, result);
         }
@@ -1191,9 +1199,14 @@ impl Store {
         limit: usize,
         filter: &SearchFilter,
     ) -> Result<Vec<(String, f32)>, RetrievalError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let limit = limit.min(i64::MAX as usize);
+        // The embedding is selected first so a rejected row never allocates
+        // identifiers; only one decoded vector is resident at any moment.
         let mut statement = self.connection.prepare(
-            "SELECT c.chunk_id, c.embedding
+            "SELECT c.embedding, c.chunk_id
              FROM chunks AS c
              JOIN documents AS d ON d.document_id = c.document_id
              WHERE (?1 IS NULL OR d.filename = ?1)
@@ -1215,20 +1228,52 @@ impl Store {
         let mut top = BinaryHeap::<Reverse<RankedId>>::with_capacity(limit);
 
         while let Some(row) = rows.next()? {
-            let chunk_id: String = row.get(0)?;
-            let bytes: Vec<u8> = row.get(1)?;
-            let embedding = decode_embedding(&bytes, query.len())?;
-            let similarity = dot_product(query, &embedding);
-            let candidate = RankedId {
+            let bytes = match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Blob(bytes) => bytes,
+                _ => {
+                    return Err(RetrievalError::InvalidInput(
+                        "stored embedding is not a binary blob",
+                    ));
+                }
+            };
+            let similarity = dot_product_encoded(query, bytes)?;
+            let admits = if top.len() < limit {
+                true
+            } else {
+                let smallest = &top.peek().expect("candidate heap is not empty").0;
+                match similarity.total_cmp(&smallest.score) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    // Equal scores use the same identifier tie-break as the final
+                    // ranking so the cut-off stays deterministic.
+                    Ordering::Equal => match row.get_ref(1)? {
+                        rusqlite::types::ValueRef::Text(bytes) => {
+                            let chunk_id = std::str::from_utf8(bytes).map_err(|_| {
+                                RetrievalError::InvalidInput(
+                                    "stored chunk identifier is not valid UTF-8",
+                                )
+                            })?;
+                            chunk_id < smallest.chunk_id.as_str()
+                        }
+                        _ => {
+                            return Err(RetrievalError::InvalidInput(
+                                "stored chunk identifier is not text",
+                            ));
+                        }
+                    },
+                }
+            };
+            if !admits {
+                continue;
+            }
+            let chunk_id: String = row.get(1)?;
+            if top.len() == limit {
+                top.pop();
+            }
+            top.push(Reverse(RankedId {
                 chunk_id,
                 score: similarity,
-            };
-            if top.len() < limit {
-                top.push(Reverse(candidate));
-            } else if top.peek().is_some_and(|smallest| candidate > smallest.0) {
-                top.pop();
-                top.push(Reverse(candidate));
-            }
+            }));
         }
         let mut candidates: Vec<_> = top
             .into_iter()
@@ -1305,35 +1350,51 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    fn load_search_result(&self, chunk_id: &str) -> Result<SearchResult, RetrievalError> {
-        self.connection
-            .query_row(
-                "SELECT c.document_id, c.chunk_id, d.filename, c.page_number,
-                        c.section_title, c.start_offset, c.end_offset, c.content
-                 FROM chunks AS c
-                 JOIN documents AS d ON d.document_id = c.document_id
-                 WHERE c.chunk_id = ?1",
-                [chunk_id],
-                |row| {
-                    Ok(SearchResult {
-                        document_id: row.get(0)?,
-                        chunk_id: row.get(1)?,
-                        filename: row.get(2)?,
-                        page_number: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
-                        section_title: row.get(4)?,
-                        start_offset: row.get::<_, i64>(5)? as usize,
-                        end_offset: row.get::<_, i64>(6)? as usize,
-                        text: row.get(7)?,
-                        score: 0.0,
-                        semantic_rank: None,
-                        lexical_rank: None,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(RetrievalError::InvalidInput(
-                "index entry disappeared while constructing search results",
-            ))
+    /// Load every requested chunk row in a single statement.
+    ///
+    /// The semantic scan produces candidate identifiers only; this batch lookup
+    /// replaces the per-candidate `SELECT` that dominated small top-k searches.
+    fn load_search_results<'a>(
+        &self,
+        chunk_ids: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Result<HashMap<String, SearchResult>, RetrievalError> {
+        let count = chunk_ids.len();
+        if count == 0 {
+            return Ok(HashMap::new());
+        }
+        let placeholders = (1..=count)
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let statement = format!(
+            "SELECT c.document_id, c.chunk_id, d.filename, c.page_number,
+                    c.section_title, c.start_offset, c.end_offset, c.content
+             FROM chunks AS c
+             JOIN documents AS d ON d.document_id = c.document_id
+             WHERE c.chunk_id IN ({placeholders})"
+        );
+        let mut statement = self.connection.prepare(&statement)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(chunk_ids), |row| {
+            Ok(SearchResult {
+                document_id: row.get(0)?,
+                chunk_id: row.get(1)?,
+                filename: row.get(2)?,
+                page_number: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
+                section_title: row.get(4)?,
+                start_offset: row.get::<_, i64>(5)? as usize,
+                end_offset: row.get::<_, i64>(6)? as usize,
+                text: row.get(7)?,
+                score: 0.0,
+                semantic_rank: None,
+                lexical_rank: None,
+            })
+        })?;
+        let mut loaded = HashMap::with_capacity(count);
+        for row in rows {
+            let result = row?;
+            loaded.insert(result.chunk_id.clone(), result);
+        }
+        Ok(loaded)
     }
 }
 
@@ -1668,31 +1729,38 @@ fn encode_embedding(embedding: &[f32]) -> Vec<u8> {
     bytes
 }
 
-fn decode_embedding(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>, RetrievalError> {
-    if bytes.len() != dimensions * std::mem::size_of::<f32>() {
+/// Compute the dot product directly from the stored little-endian blob.
+///
+/// Decoding into a `Vec<f32>` per scanned chunk made the semantic scan allocate
+/// once per chunk in the index. Reading the blob in place keeps the scan bounded
+/// by a single vector of accumulator state.
+fn dot_product_encoded(query: &[f32], bytes: &[u8]) -> Result<f32, RetrievalError> {
+    let dimensions = query.len();
+    let word_bytes = std::mem::size_of::<f32>();
+    if bytes.len() != std::mem::size_of_val(query) {
         return Err(RetrievalError::InvalidEmbedding {
             expected: dimensions,
-            actual: bytes.len() / std::mem::size_of::<f32>(),
+            actual: bytes.len() / word_bytes,
         });
     }
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let embedding: Vec<f32> = chunks
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
-    if embedding.iter().any(|value| !value.is_finite()) {
-        return Err(RetrievalError::InvalidInput(
-            "stored embedding contains a non-finite value",
-        ));
+    let (words, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(RetrievalError::InvalidEmbedding {
+            expected: dimensions,
+            actual: bytes.len() / word_bytes,
+        });
     }
-    Ok(embedding)
-}
-
-fn dot_product(left: &[f32], right: &[f32]) -> f32 {
-    left.iter()
-        .zip(right)
-        .map(|(left, right)| left * right)
-        .sum()
+    let mut total = 0.0_f32;
+    for (query, word) in query.iter().zip(words) {
+        let stored = f32::from_le_bytes(*word);
+        if !stored.is_finite() {
+            return Err(RetrievalError::InvalidInput(
+                "stored embedding contains a non-finite value",
+            ));
+        }
+        total += query * stored;
+    }
+    Ok(total)
 }
 
 fn reciprocal_rank_score(
