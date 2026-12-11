@@ -340,7 +340,9 @@ and no model weights were downloaded.
 
 ### First real GitHub Actions results
 
-The first real run happened on commit `cdc7675` (`CI`, run `48827319645`):
+Two runs have executed. **Both are recorded here as observed, not projected.**
+
+Run 1 — commit `cdc7675` (`CI`, run `48827319645`):
 
 | Job | Result |
 | --- | --- |
@@ -355,15 +357,30 @@ configured" above. The workflow files themselves were accepted by GitHub, the
 `plan`/matrix logic and the pinned actions resolved, and no secret or model
 weight was involved.
 
-Not covered yet: the Windows packaging job (`Build installers`) has not been
-dispatched. `gh workflow run build.yml` from this environment returned **HTTP 403
-– Resource not accessible by integration**, because the available token only has
-`contents` scope. Dispatch it from the Actions tab, or with a token that has
+Run 2 — commit `7063061` (`CI`, run `48841874702`): **all jobs passed.**
+
+| Job | Result | Verified steps |
+| --- | --- | --- |
+| Repository hygiene | passed | secret/weight/database scan |
+| Frontend (typecheck, lint, tests, build) | passed | `npm ci`, typecheck, lint, Vitest, `vite build` |
+| Rust (fmt, check, clippy, tests) | passed | `cargo fmt --check`, `cargo check --workspace --all-targets --locked`, `cargo clippy --all-targets --locked -D warnings`, `cargo test --workspace --locked`, FastEmbed/ONNX Runtime verification |
+
+This is the first green CI run for the repository. It validates the locked
+dependency graph, the clippy gate, the full test suite on Linux, and the
+FastEmbed/ONNX Runtime assumptions without downloading model weights.
+
+Still not run: the Windows packaging job (`Build installers`). `gh workflow run
+build.yml` from this environment returns **HTTP 403 – Resource not accessible by
+integration**, because the available token only has `contents` scope and no
+`actions: write`. Dispatch it from the Actions tab, or with a token that has
 `actions: write`:
 
 ```sh
 gh workflow run build.yml --ref main -f platforms=windows
 ```
+
+Until that run exists there is no Windows installer, and this document does not
+claim one.
 
 ## Repository state
 
@@ -373,7 +390,7 @@ Phases 9 and 10 are committed on `main` and pushed to `origin`:
 | --- | --- |
 | `fe8e7a2` | `feat(perf): ...` — Phase 9.1–9.3 application, retrieval, desktop and UI changes plus their docs |
 | `cdc7675` | `chore(ci): ...` — Phase 10 CI workflows, audits, `RELEASE.md`, packaging config and docs |
-| `fix(ci): ...` (follow-up commit) | Drops the tauri config keys the locked crates reject, after the first real CI run |
+| `fix(ci): ...` (follow-up) | Drops the tauri config keys the locked crates reject, after the first real CI run |
 
 Tracked content was checked before committing: `git ls-files` contains no `.env`
 file, private key, model weight (`.onnx`, `.safetensors`, `.gguf`, `.pt`, `.pth`,

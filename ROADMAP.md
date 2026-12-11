@@ -340,9 +340,12 @@ implementation; model files are never downloaded automatically.
   Progress: the first real `CI` run (`48827319645`, commit `cdc7675`) passed the
   hygiene and frontend jobs and failed the Rust job on the unsupported
   `build.windows.staticVCRuntime` config key, which was fixed by the follow-up
-  `fix(ci)` commit. The
-  Windows packaging job still has to be dispatched (the available token has no
-  `actions: write` scope), and no release build or release exists yet.
+  `fix(ci)` commit. The second run (`48841874702`, commit `7063061`) passed all
+  three jobs — hygiene, frontend, and Rust including fmt, check, Clippy with
+  `-D warnings`, the full test suite and the FastEmbed/ONNX Runtime verification —
+  so real CI is green. The Windows packaging job still has to be dispatched (the
+  available token has no `actions: write` scope), and no release build, tag or
+  release exists yet.
 
 ## Ongoing acceptance criteria
 
