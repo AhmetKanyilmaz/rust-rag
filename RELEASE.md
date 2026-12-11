@@ -98,22 +98,33 @@ are resolved at package time:
 
 | Platform | Handled automatically | Still required on the host |
 | --- | --- | --- |
-| Windows x64 | WebView2 (`embedBootstrapper`, silent) and the VC++ runtime DLLs (`bundleVCRuntime`), both inside the NSIS installer | Windows 10/11 x64 (WebView2 is preinstalled on current Windows; the embedded bootstrapper installs it when missing, which needs internet access) |
+| Windows x64 | WebView2 (`embedBootstrapper`, silent) and the VC++ runtime (statically linked into the executable by Tauri), both inside the NSIS installer | Windows 10/11 x64 (WebView2 is preinstalled on current Windows; the embedded bootstrapper installs it when missing, which needs internet access) |
 | Linux x64 | ONNX Runtime, the app binary and its assets inside the AppImage | GTK 3 and WebKitGTK 4.1 (`libwebkit2gtk-4.1-0`, `libgtk-3-0`). AppImage cannot legally ship WebKitGTK, so a missing library stops the app from launching |
 | macOS ARM64 / Intel | ONNX Runtime, all app resources and frameworks inside the `.app` in the DMG | macOS 11 or newer (`minimumSystemVersion`); Gatekeeper approval because the build is unsigned |
 
-Why the Windows CRT is configured the way it is:
+How the Windows runtime is configured (and why the first CI run changed it):
 
-- `build.windows.staticVCRuntime` is set to `false` so the application and the
-  ONNX Runtime static archive use the same (dynamic) MSVC runtime. Mixing a
-  static CRT with `ort`'s `/MD`-built archive can fail to link or crash.
-- `bundle.windows.bundleVCRuntime` is `true`, so the required
-  `vcruntime140*.dll` / `msvcp140*.dll` files are installed next to the
-  executable. End users never install the VC++ Redistributable themselves.
+- The first real CI run (`run 48827319645`, commit `cdc7675`) failed in
+  `cargo check --workspace` because `build.windows.staticVCRuntime` is an unknown
+  field for the locked `tauri-utils` 2.9.3 / `tauri-build` 2.6.3 crates. The
+  installed `@tauri-apps/cli` 2.13 knows that key, but `tauri-build` parses the
+  config, so the key was removed. `bundle.windows.bundleVCRuntime` is also
+  unsupported by the locked crates and was removed for the same reason.
+- With those keys unavailable, Tauri falls back to its default: the MSVC build
+  statically links the VC runtime, so the installer needs **no VC++
+  Redistributable** and ships no `vcruntime140*.dll` / `msvcp140*.dll`. The
+  imported-DLL audit fails if such a DLL ever appears in the executable's
+  imports while the config expects static linking.
 - `bundle.windows.webviewInstallMode` is `embedBootstrapper` (silent), so the
   NSIS installer installs WebView2 when it is missing instead of failing to
   launch. `offlineInstaller` is the alternative when a fully offline installer is
   required (about +127 MB).
+- Upgrade path (not applied here, to avoid an unvalidated dependency bump):
+  raising `tauri`/`tauri-build` to the versions that understand
+  `build.windows.staticVCRuntime` and `bundle.windows.bundleVCRuntime` allows
+  switching to a dynamic CRT plus bundled DLLs. Only do that together with a
+  green Windows packaging run, because changing the CRT affects ONNX Runtime's
+  `/MD` prebuilt archive.
 
 ONNX Runtime linking per platform, based on `ort-sys` 2.0.0-rc.13
 (`download-binaries` always links `static=onnxruntime`):
@@ -322,58 +333,55 @@ and no model weights were downloaded.
 | Pinned action revisions (7 actions, GitHub API) | all HTTP 200 on 2026-12-11 |
 | Runner labels (`actions/runner-images` README) | `windows-latest` = Windows Server 2025, `ubuntu-22.04`, `macos-15` (arm64) and `macos-15-intel` are available; `macos-14` is no longer listed, so the ARM64 job uses `macos-15` |
 | Rust toolchain `1.100.1` channel manifest | reachable (HTTP 200) |
-| `tauri.conf.json` against `schema.tauri.app/config/2` | 0 validation errors |
 | `plan` job simulation (`all`, `windows`, `macos`, invalid input) | 4 / 1 / 2 jobs, invalid input errors out; Windows is always first |
 | `verify-installer-runtime.sh` on a synthetic Linux AppImage | passes (reports `libc.so.6`) |
 | same script with an injected `.onnx` and a shared-ONNX binary | fails with 2 errors and exit code 1 |
 | `git diff --check` | clean |
 
-Not covered locally: the Windows (`objdump` import audit) and macOS (`hdiutil`
-+ `otool`) branches of `verify-installer-runtime.sh`, the actual Tauri bundle
-builds, and every GitHub-hosted runner environment. Those need the first real
-workflow run.
+### First real GitHub Actions results
 
-## Repository state and what to commit
+The first real run happened on commit `cdc7675` (`CI`, run `48827319645`):
 
-This phase changed files in place and did **not** commit, push, tag, or publish
-anything. `git status` currently shows three groups:
+| Job | Result |
+| --- | --- |
+| Repository hygiene | passed (no secrets, weights or databases tracked) |
+| Frontend (typecheck, lint, tests, build) | passed |
+| Rust (fmt, check, clippy, tests) | **failed** in `cargo check --workspace` |
 
-1. Uncommitted Phase 9.3 work that predates this phase (application/retrieval
-   hardware profiles and performance settings):
-   `crates/application/src/lib.rs`, `crates/retrieval/src/{embedding,lib,store}.rs`,
-   `crates/retrieval/src/runtime.rs`, `crates/retrieval/tests/{performance,runtime}.rs`,
-   `apps/desktop/src-tauri/src/{commands,lib,settings}.rs`,
-   `apps/desktop/src-tauri/src/hardware.rs`,
-   `apps/desktop/src/{App.tsx,index.css,types.ts}`,
-   `apps/desktop/src/components/{SettingsPanel,PerformancePanel}.tsx` and their
-   `*.test.tsx` files, `apps/desktop/src/lib/{bridge.ts,bridge.test.ts}`,
-   `apps/desktop/src/lib/i18n.ts`, plus the `ROADMAP.md`/`TESTING.md` updates.
-2. Phase 10.1 + 10.2 distribution infrastructure (new):
-   `.github/workflows/ci.yml`, `.github/workflows/build.yml`,
-   `.github/workflows/release.yml`,
-   `.github/scripts/verify-fastembed-runtime.sh`,
-   `.github/scripts/verify-installer-runtime.sh`, `RELEASE.md`.
-3. This phase's packaging configuration and doc updates (modified):
-   `apps/desktop/src-tauri/tauri.conf.json`, `README.md`, `ROADMAP.md`.
+Cause: `tauri-build` rejected `build.windows.staticVCRuntime` as an unknown field
+for the locked `tauri-utils` 2.9.3. The key (and the unsupported
+`bundle.windows.bundleVCRuntime`) was removed; see "How the Windows runtime is
+configured" above. The workflow files themselves were accepted by GitHub, the
+`plan`/matrix logic and the pinned actions resolved, and no secret or model
+weight was involved.
 
-Nothing else needs to be committed. `target/`, `apps/desktop/dist/` and
-`apps/desktop/node_modules/` are ignored build artifacts and must stay untracked;
-verify with `git status --ignored --porcelain` before committing.
-
-Safety checks already performed on the working tree: `git ls-files` contains no
-`.env` file, private key, model weight (`.onnx`, `.safetensors`, `.gguf`, `.pt`,
-`.pth`, `.ckpt`) or SQLite database, and the CI `hygiene` job enforces the same
-rule on every push.
-
-Suggested commit sequence (only after explicit approval, and only after the
-Phase 9.3 work has been reviewed together with it):
+Not covered yet: the Windows packaging job (`Build installers`) has not been
+dispatched. `gh workflow run build.yml` from this environment returned **HTTP 403
+– Resource not accessible by integration**, because the available token only has
+`contents` scope. Dispatch it from the Actions tab, or with a token that has
+`actions: write`:
 
 ```sh
-git add .github/workflows .github/scripts RELEASE.md \
-        apps/desktop/src-tauri/tauri.conf.json README.md ROADMAP.md
-git commit -m "chore(ci): add Windows-first packaging, release workflow and runtime audits"
+gh workflow run build.yml --ref main -f platforms=windows
 ```
 
-Keep the Phase 9.3 application changes in their own commit so the packaging
-infrastructure can be reviewed and reverted independently.
+## Repository state
+
+Phases 9 and 10 are committed on `main` and pushed to `origin`:
+
+| Commit | Content |
+| --- | --- |
+| `fe8e7a2` | `feat(perf): ...` — Phase 9.1–9.3 application, retrieval, desktop and UI changes plus their docs |
+| `cdc7675` | `chore(ci): ...` — Phase 10 CI workflows, audits, `RELEASE.md`, packaging config and docs |
+| `fix(ci): ...` (follow-up commit) | Drops the tauri config keys the locked crates reject, after the first real CI run |
+
+Tracked content was checked before committing: `git ls-files` contains no `.env`
+file, private key, model weight (`.onnx`, `.safetensors`, `.gguf`, `.pt`, `.pth`,
+`.ckpt`) or SQLite database, and `target/`, `apps/desktop/dist/` and
+`apps/desktop/node_modules/` remain ignored build artifacts. The CI `hygiene` job
+enforces the same rule on every push and passed.
+
+No tag was created and no release was published. To release later: bump the three
+version files, run `Build installers` with `platforms: windows` first, then the
+**Release (draft)** workflow as described above.
 

@@ -40,15 +40,20 @@ warn() {
 
 config_value() {
     if command -v jq >/dev/null 2>&1; then
-        jq -r "$1" "$config"
+        jq -r "$1 | if . == null then \"\" else . end" "$config"
     elif command -v python3 >/dev/null 2>&1; then
         python3 - "$config" "$1" <<'PY'
 import json, sys
 config, path = sys.argv[1], sys.argv[2]
 value = json.load(open(config))
 for key in path.lstrip(".").split("."):
-    value = value.get(key, "") if isinstance(value, dict) else ""
-print(value if not isinstance(value, bool) else str(value).lower())
+    value = value.get(key) if isinstance(value, dict) else None
+if value is None:
+    print("")
+elif isinstance(value, bool):
+    print("true" if value else "false")
+else:
+    print(value)
 PY
     else
         echo ""
@@ -86,7 +91,7 @@ case "$platform" in
         ;;
 esac
 
-bundle_file="$(find $bundle_glob -maxdepth 0 -type f 2>/dev/null | head -n 1)"
+bundle_file="$(find $bundle_glob -maxdepth 0 -type f 2>/dev/null | head -n 1 || true)"
 if [ -z "$bundle_file" ]; then
     fail "No ${expected} found (looked for ${bundle_glob})."
 else
@@ -148,13 +153,13 @@ report_deps() {
             fi
             crt="$(echo "$deps" | grep -Ei '^(vcruntime|msvcp|concrt|mfc)[0-9_]*\.dll$' || true)"
             if [ -n "$crt" ]; then
-                if [ "$(config_value '.bundle.windows.bundleVCRuntime')" = "true" ]; then
-                    info "VC++ runtime is required and bundled by the installer: $(echo "$crt" | tr '\n' ' ')"
+                if [ "${vc_mode:-static}" = "bundled" ]; then
+                    info "VC++ runtime is imported and shipped by the installer: $(echo "$crt" | tr '\n' ' ')"
                 else
-                    fail "${label} needs the VC++ runtime ($(echo "$crt" | tr '\n' ' ')) but bundle.windows.bundleVCRuntime is not enabled."
+                    fail "${label} imports the VC++ runtime ($(echo "$crt" | tr '\n' ' ')) but Tauri is expected to link it statically; set bundle.windows.bundleVCRuntime once the tauri crates support it."
                 fi
             else
-                info "no external VC++ runtime dependency in ${label}"
+                info "no external VC++ runtime import in ${label} (statically linked)"
             fi
             ;;
     esac
@@ -214,8 +219,22 @@ case "$platform" in
         fi
         ;;
     windows)
-        if [ "$(config_value '.build.windows.staticVCRuntime')" != "false" ]; then
-            warn "build.windows.staticVCRuntime is not false; the ORT MSVC archive and the app may link different CRTs."
+        # `build.windows.staticVCRuntime` and `bundle.windows.bundleVCRuntime` are
+        # only understood by newer tauri crates. When they are unavailable the
+        # app relies on Tauri's default static VC runtime linking, which needs no
+        # redistributable; the import audit below verifies that.
+        static_crt="$(config_value '.build.windows.staticVCRuntime')"
+        bundle_vc="$(config_value '.bundle.windows.bundleVCRuntime')"
+        if [ "$bundle_vc" = "true" ] || [ "$static_crt" = "false" ]; then
+            vc_mode="bundled"
+            if [ "$bundle_vc" != "true" ]; then
+                fail "dynamic VC runtime is configured but bundle.windows.bundleVCRuntime is not true; users would need the VC++ Redistributable."
+            else
+                info "VC++ runtime DLLs are bundled by the installer"
+            fi
+        else
+            vc_mode="static"
+            info "VC++ runtime is linked statically by Tauri (no redistributable required)"
         fi
         webview_mode="$(config_value '.bundle.windows.webviewInstallMode.type')"
         case "$webview_mode" in
@@ -224,7 +243,7 @@ case "$platform" in
             *)
                 fail "bundle.windows.webviewInstallMode is '${webview_mode}'; users without WebView2 could not launch the app." ;;
         esac
-        app_exe="$(find $binary_glob -maxdepth 0 -type f 2>/dev/null | head -n 1)"
+        app_exe="$(find $binary_glob -maxdepth 0 -type f 2>/dev/null | head -n 1 || true)"
         if [ -n "$app_exe" ]; then
             report_deps "application binary (${app_exe##*/})" "$app_exe"
         else

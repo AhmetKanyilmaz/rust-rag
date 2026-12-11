@@ -7,10 +7,7 @@
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist",
-    "windows": {
-      "staticVCRuntime": false
-    }
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": false,
@@ -35,7 +32,6 @@
     "category": "Utility",
     "shortDescription": "Local-first retrieval-augmented generation",
     "windows": {
-      "bundleVCRuntime": true,
       "webviewInstallMode": {
         "type": "embedBootstrapper",
         "silent": true

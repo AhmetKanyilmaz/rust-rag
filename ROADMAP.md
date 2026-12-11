@@ -294,11 +294,15 @@ implementation; model files are never downloaded automatically.
   any build, `platforms: windows` runs only the Windows job, Windows is always the
   first matrix entry, `fail-fast` is disabled, and only the macOS Intel entry may
   fail the run.
-- [x] Bundle redistributable Windows runtime dependencies: `bundleVCRuntime: true`
-  installs the VC++ runtime DLLs with the app, `staticVCRuntime: false` keeps the
-  app and the `/MD`-built ONNX Runtime archive on one CRT, and
-  `webviewInstallMode: embedBootstrapper` (silent) installs WebView2 when missing.
-  NSIS installs per user with LZMA compression and English/Turkish languages.
+- [x] Bundle redistributable Windows runtime dependencies: WebView2 is installed
+  by the NSIS installer through `embedBootstrapper` (silent) and the VC++ runtime
+  is linked statically into the executable by Tauri, so no redistributable is
+  needed. NSIS installs per user with LZMA compression and English/Turkish
+  languages. The first real CI run proved that `build.windows.staticVCRuntime`
+  and `bundle.windows.bundleVCRuntime` are rejected by the locked
+  `tauri-utils` 2.9.3 / `tauri-build` 2.6.3, so both keys were removed and the
+  static-CRT path plus the import audit are used instead; the dependency-upgrade
+  path for bundled DLLs is documented in `RELEASE.md`.
 - [x] Set `macOS.minimumSystemVersion` to `11.0` and keep
   `appimage.bundleMediaFramework` disabled so the DMG/AppImage stay small and the
   host requirements remain explicit.
@@ -333,6 +337,12 @@ implementation; model files are never downloaded automatically.
   record the first real results, including the Windows `objdump`/macOS `otool`
   branches of the installer audit; no CI pass, release build, or release has been
   claimed, and nothing was committed, pushed, tagged or published.
+  Progress: the first real `CI` run (`48827319645`, commit `cdc7675`) passed the
+  hygiene and frontend jobs and failed the Rust job on the unsupported
+  `build.windows.staticVCRuntime` config key, which was fixed by the follow-up
+  `fix(ci)` commit. The
+  Windows packaging job still has to be dispatched (the available token has no
+  `actions: write` scope), and no release build or release exists yet.
 
 ## Ongoing acceptance criteria
 
