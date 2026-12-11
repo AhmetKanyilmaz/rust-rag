@@ -1,0 +1,153 @@
+name: CI
+
+# Continuous integration for the whole workspace. Every job runs read-only with
+# no secrets, no model downloads and no publishing permissions.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: no job in this workflow needs to write to the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Point the retrieval stack at an empty cache on the runner workspace: the
+  # model-dependent tests stay ignored, so no model weights are downloaded by CI.
+  RUST_RAG_MODEL_CACHE_DIR: ${{ github.workspace }}/ci-model-cache
+
+jobs:
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+
+      - name: Reject tracked secrets, model weights and local databases
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden_pattern='(^|/)(\.env$|\.env\.(local|development|production|test)$)'
+          forbidden_pattern+='|(^|/)id_(rsa|dsa|ecdsa|ed25519)$'
+          forbidden_pattern+='|\.(onnx|safetensors|gguf|pt|pth|ckpt)$'
+          forbidden_pattern+='|\.(db|db-wal|db-shm|sqlite|sqlite3)$'
+          forbidden="$(git ls-files | grep -Ei "$forbidden_pattern" || true)"
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden files are tracked in git:"
+            echo "$forbidden"
+            echo "Model weights, credentials and local databases must never be committed."
+            exit 1
+          fi
+          echo "No credentials, model weights or local databases are tracked."
+
+  rust:
+    name: Rust (fmt, check, clippy, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux system dependencies for the Tauri crate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # dtolnay/rust-toolchain master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
+        with:
+          shared-key: ci-linux
+          cache-on-failure: true
+
+      - name: Cache prebuilt ONNX Runtime binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-pyke-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ort-pyke-${{ runner.os }}-
+
+      - name: Create empty model cache directory
+        run: mkdir -p "$RUST_RAG_MODEL_CACHE_DIR"
+
+      - name: Provide a frontend asset directory for the Tauri context macro
+        # `cargo check`/Clippy evaluate the Tauri context in a debug profile that
+        # uses `devUrl`, but the generated context still expects the configured
+        # `frontendDist` path to exist. The real bundle is built by the frontend
+        # job and by the packaging workflow.
+        run: |
+          mkdir -p apps/desktop/dist
+          if [ ! -f apps/desktop/dist/index.html ]; then
+            printf '<!doctype html>\n<meta charset="utf-8">\n' > apps/desktop/dist/index.html
+          fi
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Verify FastEmbed and ONNX Runtime requirements
+        run: bash .github/scripts/verify-fastembed-runtime.sh
+
+  frontend:
+    name: Frontend (typecheck, lint, tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install dependencies from the lockfile
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Build frontend bundle
+        run: npm run build

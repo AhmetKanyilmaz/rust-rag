@@ -245,6 +245,95 @@ implementation; model files are never downloaded automatically.
   TESTING.md. No release build, model download, benchmark, commit, or push was
   performed.
 
+## Phase 10 — Distribution and release engineering
+
+### Phase 10.1 — CI/CD and release infrastructure
+
+- [x] Add a continuous integration workflow that runs Rust formatting, a
+  workspace check with `--locked`, Clippy with `-D warnings`, the full workspace
+  test suite, and frontend typecheck, lint, tests, and production build; the
+  Tauri crate's GTK/WebKit development packages are installed on Linux and the
+  model-dependent test stays ignored against an empty model cache.
+- [x] Add a repository hygiene job that fails when credentials, private keys,
+  model weights, or local SQLite databases are tracked in git.
+- [x] Add a reusable cross-platform build matrix (Windows x64 NSIS + MSI, Linux
+  x64 DEB + AppImage on the Ubuntu 22.04 glibc baseline, macOS Apple Silicon DMG,
+  and a best-effort macOS Intel DMG) that collects installers into per-platform
+  workflow artifacts. (Simplified to Windows NSIS, Linux AppImage and macOS
+  Intel/ARM64 DMGs in Phase 10.2.)
+- [x] Add a manual release workflow with version tag support: it validates the
+  tag format, requires `Cargo.toml`, `package.json`, and `tauri.conf.json` to
+  agree, rejects a tag that points at another commit, generates sorted SHA-256
+  checksums, and creates a **draft** release only.
+- [x] Manage dependencies for packaging: keep `fastembed` pinned to `=6.1.0`
+  with prebuilt ONNX Runtime binaries, cache Cargo, npm, and the
+  `~/.cache/ort.pyke.io` archive, and build from `Cargo.lock` plus
+  `package-lock.json` with `--locked` and `npm ci`.
+- [x] Add `.github/scripts/verify-fastembed-runtime.sh` to verify the FastEmbed
+  pin and features, report the resolved ONNX Runtime archive and its
+  static/dynamic link mode, and fail if model weights appear in the model cache.
+- [x] Apply minimum GitHub Actions permissions (`contents: read` everywhere,
+  `contents: write` only for the draft-release job), pin every third-party action
+  to a full commit SHA, disable persisted checkout credentials, and keep all
+  publishing manual without storing API keys or model weights.
+- [x] Document the build and release procedure, checksum verification, ONNX
+  Runtime requirements, and unsigned installer limitations in `RELEASE.md`.
+- [ ] Run the CI, packaging, and release workflows on GitHub Actions and record
+  the first real results; only workflow syntax was validated locally
+  (`actionlint`, YAML parsing, `bash -n`, and a manual run of the FastEmbed/ONNX
+  Runtime verification script). No CI pass, release build, or release has been
+  claimed.
+
+### Phase 10.2 — Simplified distribution and real CI builds
+
+- [x] Simplify the release matrix to four artifacts: Windows x64 NSIS
+  `-setup.exe`, Linux x64 AppImage, macOS Intel DMG and macOS ARM64 DMG. MSI and
+  DEB are no longer produced or published, and the workflow, release notes and
+  all installer globs only accept the simplified set.
+- [x] Make Windows packaging independent: a `plan` job resolves the matrix before
+  any build, `platforms: windows` runs only the Windows job, Windows is always the
+  first matrix entry, `fail-fast` is disabled, and only the macOS Intel entry may
+  fail the run.
+- [x] Bundle redistributable Windows runtime dependencies: `bundleVCRuntime: true`
+  installs the VC++ runtime DLLs with the app, `staticVCRuntime: false` keeps the
+  app and the `/MD`-built ONNX Runtime archive on one CRT, and
+  `webviewInstallMode: embedBootstrapper` (silent) installs WebView2 when missing.
+  NSIS installs per user with LZMA compression and English/Turkish languages.
+- [x] Set `macOS.minimumSystemVersion` to `11.0` and keep
+  `appimage.bundleMediaFramework` disabled so the DMG/AppImage stay small and the
+  host requirements remain explicit.
+- [x] Verify ONNX Runtime linking per platform: `ort-sys` links
+  `static=onnxruntime` on Linux, Windows and macOS; the new audit fails if a
+  shipped binary depends on `onnxruntime.dll`/`libonnxruntime.so`/
+  `libonnxruntime.dylib`, or if a macOS build links outside system paths and
+  `@executable_path`/`@rpath`.
+- [x] Add `.github/scripts/verify-installer-runtime.sh`: checks the expected
+  installer exists and is not truncated, no model weights are packaged, the
+  dynamic dependency list of the shipped binary is printed, the Windows WebView2
+  mode and bundled VC++ runtime are enforced, and missing host libraries
+  (GTK 3 / WebKitGTK 4.1 for the AppImage) are reported instead of failing
+  silently. Warnings are used when a platform cannot be inspected.
+- [x] Document that end users need no Rust, Node.js, Python or Git; the first-run
+  model setup is unchanged, Ollama is only installed with user consent, and no AI
+  model weights are bundled or downloaded by CI.
+- [x] Validate workflows locally: `actionlint 1.7.12` reports 0 errors, every
+  shell step passes `bash -n`, all seven pinned action SHAs resolve on the GitHub
+  API, `windows-latest`/`ubuntu-22.04`/`macos-15`/`macos-15-intel` are listed in
+  `actions/runner-images` (`macos-14` is gone), Rust `1.100.1` is published,
+  `tauri.conf.json` validates against `schema.tauri.app/config/2`, the `plan` job
+  was simulated for `all`/`windows`/`macos`/invalid input, the installer audit was
+  exercised against synthetic good and bad Linux AppImages, and
+  `git diff --check` is clean.
+- [x] Prepare the repository for a first real CI run: confirm the working tree
+  contains no `.env`, private key, model weight or SQLite database, keep
+  `target/`, `node_modules/` and `dist/` untracked, and document exactly which
+  files belong to the Phase 9.3 commit and which belong to the Phase 10.1/10.2
+  packaging commit in `RELEASE.md`.
+- [ ] Run the CI, Windows packaging and release workflows on GitHub Actions and
+  record the first real results, including the Windows `objdump`/macOS `otool`
+  branches of the installer audit; no CI pass, release build, or release has been
+  claimed, and nothing was committed, pushed, tagged or published.
+
 ## Ongoing acceptance criteria
 
 - No mandatory cloud services, telemetry, paid dependencies, or hardcoded

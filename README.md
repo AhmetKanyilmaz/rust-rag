@@ -186,12 +186,14 @@ npm ci
 npm run tauri dev
 ```
 
-Build a Debian package with `npm run tauri -- build --bundles deb`. Linux builds
-require GTK 3 and WebKit2GTK development libraries; on Debian/Ubuntu, install
-the system packages listed in [TESTING.md](TESTING.md) first. After installing
-them, native Linux compilation and desktop IPC tests pass in the current
-Codespaces environment, and the Linux `.deb` release bundle builds. Windows and
-macOS native builds remain unverified.
+Build the Linux release bundle with `npm run tauri -- build --bundles appimage`.
+Linux builds require GTK 3 and WebKit2GTK development libraries; on
+Debian/Ubuntu, install the system packages listed in [TESTING.md](TESTING.md)
+first. After installing them, native Linux compilation and desktop IPC tests pass
+in the current Codespaces environment, and the Linux `.deb` validation bundle
+built during Phase 6. The release artifacts are the Windows NSIS installer, the
+Linux AppImage and the macOS DMGs; see [RELEASE.md](RELEASE.md) for the packaging
+matrix, runtime dependencies and release procedure.
 
 On Linux hosts without those packages, validate the non-desktop Rust workspace
 with `cargo check --workspace --exclude rust-rag-desktop --all-targets`,

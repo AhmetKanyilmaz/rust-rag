@@ -1,0 +1,209 @@
+name: Build installers
+
+# Cross-platform build matrix producing the simplified release set:
+#   Windows x64 -> NSIS setup.exe
+#   Linux x64   -> AppImage
+#   macOS Intel -> DMG
+#   macOS ARM64 -> DMG
+#
+# Reusable (called by the release workflow) and runnable manually to validate
+# packaging without creating a release. It never publishes anything.
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Which platform jobs to build"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - linux
+          - macos
+  workflow_call:
+    inputs:
+      tag:
+        description: "Optional version label for this build (e.g. v0.1.0)"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "Which platform jobs to build (all, windows, linux, macos)"
+        required: false
+        type: string
+        default: "all"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-installers-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Release builds never download or bundle model weights.
+  RUST_RAG_MODEL_CACHE_DIR: ${{ github.workspace }}/build-model-cache
+
+jobs:
+  # Resolves the platform matrix before any build starts. Keeping this in a
+  # cheap Ubuntu job lets `platforms: windows` run only the Windows packaging,
+  # and guarantees Windows is always the first matrix entry.
+  plan:
+    name: Plan build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      count: ${{ steps.set.outputs.count }}
+    steps:
+      - name: Resolve matrix
+        id: set
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          platforms="${PLATFORMS:-all}"
+          case "$platforms" in
+            all | windows | linux | macos) ;;
+            *)
+              echo "::error::Unsupported platforms input '$platforms' (expected all, windows, linux or macos)."
+              exit 1
+              ;;
+          esac
+          all='[
+            {"name":"windows-x64-nsis","group":"windows","os":"windows-latest","bundles":"nsis","expected":"*-setup.exe","artifact":"rust-rag-windows-x64-nsis","experimental":false},
+            {"name":"linux-x64-appimage","group":"linux","os":"ubuntu-22.04","bundles":"appimage","expected":"*.AppImage","artifact":"rust-rag-linux-x64-appimage","experimental":false},
+            {"name":"macos-arm64-dmg","group":"macos","os":"macos-15","bundles":"dmg","expected":"*.dmg","artifact":"rust-rag-macos-arm64-dmg","experimental":false},
+            {"name":"macos-x64-dmg","group":"macos","os":"macos-15-intel","bundles":"dmg","expected":"*.dmg","artifact":"rust-rag-macos-x64-dmg","experimental":true}
+          ]'
+          matrix="$(jq -c --arg p "$platforms" \
+            'if $p == "all" then . else map(select(.group == $p)) end' <<<"$all")"
+          count="$(jq 'length' <<<"$matrix")"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No build jobs matched platforms '$platforms'."
+            exit 1
+          fi
+          echo "Building $count installer job(s): $(jq -r 'map(.name) | join(", ")' <<<"$matrix")"
+          {
+            echo "matrix=$matrix"
+            echo "count=$count"
+          } >>"$GITHUB_OUTPUT"
+
+  installers:
+    name: ${{ matrix.name }}
+    needs: plan
+    # Windows-first: `plan` always lists Windows first, `fail-fast` is off, and
+    # only the macOS Intel entry may fail the run, so no other platform can block
+    # Windows packaging or its artifacts.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux bundling dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev libxdo-dev libfuse2
+
+      - name: Reclaim disk space on the Linux runner
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # dtolnay/rust-toolchain master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
+        with:
+          shared-key: installers-${{ matrix.name }}
+          cache-on-failure: true
+
+      - name: Cache prebuilt ONNX Runtime binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # actions/cache v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-pyke-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ort-pyke-${{ runner.os }}-
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install frontend dependencies from the lockfile
+        working-directory: apps/desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: Create empty model cache directory
+        shell: bash
+        run: mkdir -p "$RUST_RAG_MODEL_CACHE_DIR"
+
+      # Bundles produced here are unsigned. Signing/notarization is a manual
+      # follow-up step documented in RELEASE.md.
+      - name: Build Tauri bundles (${{ matrix.bundles }})
+        working-directory: apps/desktop
+        run: npm run tauri -- build --bundles "${{ matrix.bundles }}" -- --locked
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="installer-artifacts"
+          mkdir -p "$out"
+          copied=0
+          while IFS= read -r -d '' file; do
+            cp "$file" "$out/"
+            copied=$((copied + 1))
+          done < <(find . -type d -name node_modules -prune -o -type f \
+            \( -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.dmg' \) -print0)
+          if [ "$copied" -eq 0 ]; then
+            echo "::error::No installer bundle was produced for ${{ matrix.name }}."
+            exit 1
+          fi
+          expected="$(find "$out" -maxdepth 1 -name '${{ matrix.expected }}' | wc -l)"
+          if [ "$expected" -eq 0 ]; then
+            echo "::error::Expected a ${{ matrix.expected }} artifact but found none."
+            ls -l "$out"
+            exit 1
+          fi
+          echo "Collected $copied installer file(s):"
+          ls -l "$out"
+
+      - name: Verify FastEmbed and ONNX Runtime requirements
+        shell: bash
+        run: bash .github/scripts/verify-fastembed-runtime.sh
+
+      - name: Audit installer runtime dependencies
+        shell: bash
+        run: bash .github/scripts/verify-installer-runtime.sh
+
+      - name: Upload installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: installer-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
