@@ -40,3 +40,7 @@ rustc-ice-*.txt
 # Frontend dependencies and build output
 apps/desktop/node_modules/
 apps/desktop/dist/
+
+# MSVC redistributable DLLs are staged from the local Visual Studio installation
+# at build time (see RELEASE.md). They are Microsoft binaries, not sources.
+apps/desktop/src-tauri/msvc-runtime/

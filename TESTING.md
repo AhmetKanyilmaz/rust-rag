@@ -280,3 +280,58 @@ successfully. `cargo test -p rust-rag-desktop --lib` then passed 27 tests
 (0 failed, 0 ignored), including the new settings persistence, invalid-override
 rejection, and startup batch-size restoration tests. Release builds, model
 downloads, benchmarks, commits, and pushes were not run.
+
+## Phase 10.2 Windows installer runtime packaging
+
+The Windows executable links the dynamic MSVC runtime (`MSVCP140.dll`,
+`MSVCP140_1.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) because the MSVC
+toolchain, the `x86_64-pc-windows-msvc` Rust toolchain and ONNX Runtime's
+prebuilt static archive are all built with `/MD`. GitHub Actions run
+`48855416907` (`Build installers`, `platforms: windows`) produced a bundle but the
+installer runtime audit failed on exactly those four imports, because nothing
+shipped them.
+
+The packaging now works like this:
+
+```sh
+bash .github/scripts/stage-msvc-runtime.sh   # Windows only, no-op elsewhere
+```
+
+- Copies the official x64 redistributable DLLs out of the runner's Visual Studio
+  installation (found via `VCToolsRedistDir`, `vswhere`, or a glob over
+  `VC/Redist/MSVC`), preferring the newest `Microsoft.VC14*.CRT/x64` folder.
+- Fails unless the full CRT set is present, and verifies every copied file is an
+  AMD64 PE image (`0x8664`) of plausible size. `Redist.txt` is copied as
+  `MICROSOFT-REDISTRIBUTABLE-LICENSE.txt` when it exists.
+- Output goes to `apps/desktop/src-tauri/msvc-runtime/`, which is git-ignored;
+  Microsoft redistributables are never committed and nothing is downloaded.
+
+`apps/desktop/src-tauri/tauri.windows.conf.json` (a Tauri platform overlay merged
+only for Windows) then ships them:
+
+```json
+{ "bundle": { "resources": { "msvc-runtime/*.dll": "" } } }
+```
+
+`tauri-build` copies the resources next to the executable and the NSIS bundler
+installs them at the install root, so a single `-setup.exe` is still the only
+artifact and users never install DLLs themselves. WebView2 keeps using
+`embedBootstrapper` (silent) and ONNX Runtime stays statically linked.
+
+Verification performed locally (Linux container, no Windows build):
+
+| Check | Result |
+| --- | --- |
+| `bash -n` on `stage-msvc-runtime.sh` and `verify-installer-runtime.sh` | clean |
+| `stage-msvc-runtime.sh` on Linux | exits 0 as a documented no-op |
+| `verify_msvc_packaging` with stubbed PE/7z data | DLLs staged and at install root → pass; missing next to the exe, nested in a subdirectory, absent from the payload → 1, 2, 2 failures respectively |
+| `tauri.windows.conf.json` | valid JSON, platform overlay accepted by `tauri-build` config loading |
+| `actionlint` on all workflows | 0 errors |
+| `verify-installer-runtime.sh` on the Linux AppImage fixture | unchanged behaviour (pass / fail with injected `.onnx` + shared ONNX) |
+| `git diff --check` | clean |
+
+Still required: a green `Build installers` run with `platforms: windows` to
+confirm the DLLs reach the installer on a real Windows runner, and to read the
+real `objdump` import table and 7-Zip payload listing. The Windows branch of the
+audit could not be executed in this Linux environment, and no Windows installer is
+claimed as working until that run exists.

@@ -161,6 +161,14 @@ jobs:
         shell: bash
         run: mkdir -p "$RUST_RAG_MODEL_CACHE_DIR"
 
+      # The Windows build links the dynamic MSVC runtime, so the official x64
+      # redistributable DLLs are staged from the runner's Visual Studio install
+      # and shipped through bundle.resources (tauri.windows.conf.json).
+      - name: Stage MSVC x64 redistributable DLLs
+        if: matrix.group == 'windows'
+        shell: bash
+        run: bash .github/scripts/stage-msvc-runtime.sh
+
       # Bundles produced here are unsigned. Signing/notarization is a manual
       # follow-up step documented in RELEASE.md.
       - name: Build Tauri bundles (${{ matrix.bundles }})

@@ -295,14 +295,15 @@ implementation; model files are never downloaded automatically.
   first matrix entry, `fail-fast` is disabled, and only the macOS Intel entry may
   fail the run.
 - [x] Bundle redistributable Windows runtime dependencies: WebView2 is installed
-  by the NSIS installer through `embedBootstrapper` (silent) and the VC++ runtime
-  is linked statically into the executable by Tauri, so no redistributable is
-  needed. NSIS installs per user with LZMA compression and English/Turkish
-  languages. The first real CI run proved that `build.windows.staticVCRuntime`
-  and `bundle.windows.bundleVCRuntime` are rejected by the locked
-  `tauri-utils` 2.9.3 / `tauri-build` 2.6.3, so both keys were removed and the
-  static-CRT path plus the import audit are used instead; the dependency-upgrade
-  path for bundled DLLs is documented in `RELEASE.md`.
+  by the NSIS installer through `embedBootstrapper` (silent) and the official
+  Microsoft x64 VC++ redistributable DLLs are staged from the runner's Visual
+  Studio installation and shipped as bundle resources
+  (`tauri.windows.conf.json` → `msvc-runtime/*.dll`), so users never install
+  runtime DLLs manually and there is still a single NSIS `-setup.exe`. NSIS
+  installs per user with LZMA compression and English/Turkish languages. The
+  unsupported `build.windows.staticVCRuntime` and
+  `bundle.windows.bundleVCRuntime` keys are deliberately not used; both are
+  rejected by the locked `tauri-utils` 2.9.3 / `tauri-build` 2.6.3 crates.
 - [x] Set `macOS.minimumSystemVersion` to `11.0` and keep
   `appimage.bundleMediaFramework` disabled so the DMG/AppImage stay small and the
   host requirements remain explicit.
@@ -311,6 +312,13 @@ implementation; model files are never downloaded automatically.
   shipped binary depends on `onnxruntime.dll`/`libonnxruntime.so`/
   `libonnxruntime.dylib`, or if a macOS build links outside system paths and
   `@executable_path`/`@rpath`.
+- [x] Verify the Windows MSVC runtime packaging end to end:
+  `stage-msvc-runtime.sh` copies the official AMD64 redistributable DLLs from the
+  runner's Visual Studio install (architecture and size checked, license text
+  kept, directory git-ignored), and the audit requires every DLL imported by
+  `rust-rag-desktop.exe` to be staged next to the executable and present at the
+  install root of the NSIS payload (7-Zip listing). Run `48855416907` exposed the
+  missing DLLs; the audit was tightened rather than relaxed.
 - [x] Add `.github/scripts/verify-installer-runtime.sh`: checks the expected
   installer exists and is not truncated, no model weights are packaged, the
   dynamic dependency list of the shipped binary is printed, the Windows WebView2
@@ -343,9 +351,14 @@ implementation; model files are never downloaded automatically.
   `fix(ci)` commit. The second run (`48841874702`, commit `7063061`) passed all
   three jobs — hygiene, frontend, and Rust including fmt, check, Clippy with
   `-D warnings`, the full test suite and the FastEmbed/ONNX Runtime verification —
-  so real CI is green. The Windows packaging job still has to be dispatched (the
-  available token has no `actions: write` scope), and no release build, tag or
-  release exists yet.
+  so real CI is green. The Windows packaging job then ran as `48855416907` and
+  failed the installer runtime audit because the executable imports
+  `MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`
+  while nothing shipped them; that packaging defect is fixed by staging the
+  official x64 redistributable DLLs from the runner's Visual Studio install and
+  shipping them as bundle resources, with the audit now verifying both the staged
+  files and the NSIS payload. A green Windows packaging run is still outstanding,
+  and no release build, tag or release exists yet.
 
 ## Ongoing acceptance criteria
 
