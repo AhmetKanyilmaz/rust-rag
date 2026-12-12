@@ -34,6 +34,10 @@ const browserSettings: AppSettings = {
   provider: "ollama",
   model: "qwen2.5:3b",
   endpoint: "http://127.0.0.1:11434",
+  nativeModelPath: null,
+  nativeThreads: null,
+  nativeThinking: false,
+  nativeContextWindow: 4096,
   embeddingModel: "multilingual-e5-small",
   topK: 5,
   contextTokenBudget: 4096,
@@ -372,6 +376,16 @@ export const bridge = {
     });
     if (!selection) return [];
     return Array.isArray(selection) ? selection : [selection];
+  },
+
+  async selectNativeModel(): Promise<string | null> {
+    requireTauri();
+    const file = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "GGUF", extensions: ["gguf"] }],
+    });
+    return typeof file === "string" ? file : null;
   },
 
   async chooseExportPath(

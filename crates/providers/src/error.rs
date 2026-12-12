@@ -7,6 +7,12 @@ pub enum LlmError {
     Timeout { provider: &'static str },
     HttpStatus { provider: &'static str, status: u16 },
     InvalidResponse { provider: &'static str },
+    InvalidModel,
+    UnsupportedChatTemplate,
+    NativeUnavailable,
+    NativeBusy,
+    NativeOutOfMemory,
+    NativeDecode,
     Cancelled,
 }
 
@@ -27,6 +33,12 @@ impl fmt::Display for LlmError {
                 write!(formatter, "{provider} returned an invalid response")
             }
             Self::Cancelled => formatter.write_str("generation was cancelled"),
+            Self::InvalidModel => formatter.write_str("could not load the GGUF model; check the file, model architecture, and available memory"),
+            Self::UnsupportedChatTemplate => formatter.write_str("the selected model does not support this chat template or thinking mode"),
+            Self::NativeUnavailable => formatter.write_str("native inference worker is unavailable"),
+            Self::NativeBusy => formatter.write_str("native inference is busy; try again after the current request"),
+            Self::NativeOutOfMemory => formatter.write_str("insufficient memory for this native model or context"),
+            Self::NativeDecode => formatter.write_str("native inference could not decode the current token batch"),
         }
     }
 }

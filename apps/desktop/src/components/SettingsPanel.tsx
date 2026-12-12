@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Check, KeyRound, Link2, Save, ShieldCheck, WifiOff } from "lucide-react";
 
 import { PerformancePanel } from "./PerformancePanel";
+import { bridge } from "../lib/bridge";
 import { providerLabel, translate } from "../lib/i18n";
 import type {
   AppSettings,
@@ -37,6 +38,7 @@ type Props = {
 };
 
 const providers: ProviderId[] = [
+  "native",
   "ollama",
   "openai",
   "gemini",
@@ -66,7 +68,9 @@ export function SettingsPanel({
   const [localMessage, setLocalMessage] = useState<string | null>(null);
   const t = (key: Parameters<typeof translate>[1]) =>
     translate(settings.locale, key);
-  const isRemote = settings.provider !== "ollama" || endpointIsRemote(settings.endpoint);
+  const isNative = settings.provider === "native";
+  const usesApiKey = !isNative && settings.provider !== "ollama";
+  const isRemote = !isNative && (usesApiKey || endpointIsRemote(settings.endpoint));
   const providerKeyStatus =
     settingsResponse?.provider === settings.provider ? settingsResponse : null;
 
@@ -79,7 +83,7 @@ export function SettingsPanel({
     event.preventDefault();
     setLocalMessage(null);
     try {
-      await onSave(settings, apiKey || undefined);
+      await onSave(settings, usesApiKey ? apiKey || undefined : undefined);
       setApiKey("");
       setLocalMessage(t("saved"));
     } catch (error) {
@@ -92,6 +96,16 @@ export function SettingsPanel({
     setLocalMessage(null);
     try {
       await onCheckProvider(isRemote);
+    } catch (error) {
+      setLocalMessage(error instanceof Error ? error.message : t("error"));
+    }
+  };
+
+  const selectModel = async () => {
+    setLocalMessage(null);
+    try {
+      const path = await bridge.selectNativeModel();
+      if (path) update("nativeModelPath", path);
     } catch (error) {
       setLocalMessage(error instanceof Error ? error.message : t("error"));
     }
@@ -116,7 +130,7 @@ export function SettingsPanel({
             <div className="settings-icon"><Link2 size={18} /></div>
             <div>
               <h2>{t("provider")}</h2>
-              <p>{t("remoteDisclosure")}</p>
+              {!isNative && <p>{t("remoteDisclosure")}</p>}
             </div>
           </div>
 
@@ -136,6 +150,32 @@ export function SettingsPanel({
                 ))}
               </select>
             </label>
+            {isNative ? (
+              <>
+                <div className="field field-wide">
+                  <button type="button" className="secondary-button" onClick={() => void selectModel()} disabled={previewMode}>
+                    {t("selectGguf")}
+                  </button>
+                  <small>{settings.nativeModelPath ?? t("noGguf")}</small>
+                </div>
+                <label className="field">
+                  <span>{t("nativeThreads")}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={256}
+                    value={settings.nativeThreads ?? ""}
+                    onChange={(event) => update("nativeThreads", event.target.value ? Number(event.target.value) : null)}
+                  />
+                </label>
+                <label className="field">
+                  <span>{t("nativeThinking")}</span>
+                  <input type="checkbox" checked={settings.nativeThinking}
+                    onChange={(event) => update("nativeThinking", event.target.checked)}
+                  />
+                </label>
+              </>
+            ) : <>
             <label className="field">
               <span>{t("model")}</span>
               <input
@@ -158,9 +198,10 @@ export function SettingsPanel({
               />
               <small>{t("endpointRules")}</small>
             </label>
+            </>}
           </div>
 
-          {settings.provider !== "ollama" && (
+          {usesApiKey && (
             <div className="field key-field">
               <label htmlFor="provider-key">{t("apiKey")}</label>
               <div className="key-entry-row">
@@ -208,19 +249,20 @@ export function SettingsPanel({
               className="secondary-button"
               type="button"
               onClick={() => void checkProvider()}
-              disabled={previewMode}
+              disabled={previewMode || (isNative && (!settings.nativeModelPath ||
+                providerKeyStatus?.nativeModelPath !== settings.nativeModelPath))}
             >
               <Link2 size={16} aria-hidden="true" />
-              {t("checkConnection")}
+              {t(isNative ? "checkGguf" : "checkConnection")}
             </button>
-            {providerStatus && (
+            {providerStatus?.provider === settings.provider && (
               <span
                 className={`connection-result ${
                   providerStatus.available ? "connection-success" : "inline-error"
                 }`}
                 role="status"
               >
-                {providerStatus.available ? t("connected") : t("unavailable")}
+                {providerStatus.available ? t(isNative ? "ggufAvailable" : "connected") : t("unavailable")}
               </span>
             )}
           </div>
@@ -307,9 +349,9 @@ export function SettingsPanel({
                 min={256}
                 max={65536}
                 step={256}
-                value={settings.contextWindow}
+                value={isNative ? settings.nativeContextWindow : settings.contextWindow}
                 onChange={(event) =>
-                  update("contextWindow", Number(event.target.value))
+                  update(isNative ? "nativeContextWindow" : "contextWindow", Number(event.target.value))
                 }
               />
             </label>

@@ -306,3 +306,49 @@ the app opens, and the first-run screen renders. Check WebView2 bootstrap on
 a clean image without WebView2, with internet available. The installer should
 open without any model weights installed. Record the Actions run and VM
 results here before publishing.
+
+## Phase 11.1 native GGUF inference
+
+Run the model-free provider tests and the existing RAG suite:
+
+```sh
+cargo test -p rust-rag-providers --features native --locked
+cargo test -p rust-rag-application --lib --locked
+```
+
+The native tests use mock workers for cache reuse, engine isolation, idle
+eviction, cancellation, and streaming. They also check split Turkish UTF-8
+and reasoning delimiters, local-path validation and the memory admission
+limit. A malformed GGUF fixture exercises the native loader itself. The
+existing Ollama and remote provider tests use an in-process loopback server.
+
+On Windows, Rust 1.100.1, VS 2019 Build Tools and libclang 18.1.1 passed the
+desktop debug type check, Clippy with warnings denied, nine provider unit
+tests, and all ten HTTP regressions. The closed-connection regression uses
+a mock socket close because a refused connection on Windows can outlast its
+HTTP timeout. Desktop TypeScript, ESLint and nine targeted Vitest tests
+passed. The separate RAG test executable failed to link with the local
+VS 2019 C++ libraries because the prebuilt ONNX Runtime references newer MSVC
+STL symbols. Recheck it with current Build Tools or the Linux CI job.
+
+A solid-LZMA NSIS fixture containing the native-linked test executable and
+the official staged MSVC files passed the payload audit. Removing the
+native notices from the fixture failed the audit. The fixture used actual
+PE import data from Visual Studio `dumpbin` in place of the runner's
+`objdump` output.
+
+An optional real-model Rust test uses a GGUF already owned by the tester:
+
+```powershell
+$env:RUST_RAG_TEST_GGUF = 'C:\models\qwen3.gguf'
+cargo test -p rust-rag-providers --features native --locked local_gguf_smoke -- --ignored
+```
+
+For desktop acceptance, select an existing Qwen3 GGUF in setup or settings.
+Keep offline mode on, index a local document using the installed embedding
+model, and ask a Turkish question. Check the loading and generation
+indicators, citation links, streamed text, cancellation, repeat-query reuse,
+and subsequent idle release. Test both thinking modes with a hybrid Qwen3
+model. Validate the normal CI installers on clean machines with the existing
+ONNX Runtime, MSVC and WebView2 checks. The real GGUF and full installer checks
+were outside the local model-free run.

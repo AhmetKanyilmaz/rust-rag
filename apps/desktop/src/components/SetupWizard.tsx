@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Cpu, ShieldCheck, Wifi, WifiOff } from "lucide-react";
 
+import { bridge } from "../lib/bridge";
 import { providerLabel, translate } from "../lib/i18n";
 import type { AppSettings, ProviderId, SystemOverview } from "../types";
 
@@ -11,7 +12,7 @@ type Props = {
   onComplete: (settings: AppSettings, apiKey?: string) => Promise<void>;
 };
 
-type RemoteProvider = Exclude<ProviderId, "ollama" | "openai-compatible">;
+type RemoteProvider = Exclude<ProviderId, "native" | "ollama" | "openai-compatible">;
 
 const remoteProviders: RemoteProvider[] = ["openai", "gemini", "anthropic"];
 
@@ -32,7 +33,8 @@ const providerDefaults: Record<RemoteProvider, { endpoint: string; model: string
 
 export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
   const [locale, setLocale] = useState(settings.locale);
-  const [mode, setMode] = useState<"local" | "remote">("local");
+  const [mode, setMode] = useState<"native" | "local" | "remote">("local");
+  const [nativePath, setNativePath] = useState(settings.nativeModelPath);
   const [provider, setProvider] = useState<RemoteProvider>("openai");
   const [apiKey, setApiKey] = useState("");
   const [remoteConfirmed, setRemoteConfirmed] = useState(false);
@@ -41,6 +43,10 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
 
   const complete = async () => {
     setError(null);
+    if (mode === "native" && !nativePath) {
+      setError(t("noGguf"));
+      return;
+    }
     if (mode === "remote") {
       if (!remoteConfirmed) {
         setError(t("setupRemoteConfirm"));
@@ -52,12 +58,13 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
       }
     }
     const next: AppSettings =
-      mode === "local"
+      mode !== "remote"
         ? {
             ...settings,
             locale,
             setupCompleted: true,
-            provider: "ollama",
+            provider: mode === "native" ? "native" : "ollama",
+            nativeModelPath: nativePath,
             offlineMode: true,
           }
         : {
@@ -71,6 +78,16 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
           };
     try {
       await onComplete(next, mode === "remote" ? apiKey : undefined);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : t("setupError"));
+    }
+  };
+
+  const selectModel = async () => {
+    setError(null);
+    try {
+      const file = await bridge.selectNativeModel();
+      if (file) setNativePath(file);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("setupError"));
     }
@@ -107,6 +124,18 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
         <div className="setup-options">
           <button
             type="button"
+            className={`setup-option ${mode === "native" ? "setup-option-selected" : ""}`}
+            onClick={() => setMode("native")}
+            aria-pressed={mode === "native"}
+          >
+            <Cpu size={19} aria-hidden="true" />
+            <span>
+              <strong>{t("native")}</strong>
+              <small>{t("nativeSetup")}</small>
+            </span>
+          </button>
+          <button
+            type="button"
             className={`setup-option ${mode === "local" ? "setup-option-selected" : ""}`}
             onClick={() => setMode("local")}
             aria-pressed={mode === "local"}
@@ -131,6 +160,15 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
           </button>
         </div>
 
+        {mode === "native" && (
+          <div className="field">
+            <button type="button" className="secondary-button" onClick={() => void selectModel()}>
+              {t("selectGguf")}
+            </button>
+            {nativePath && <small>{nativePath}</small>}
+          </div>
+        )}
+
         <section className="setup-status-card" aria-label={t("setupHardware")}>
           <div className="setup-status-heading">
             <Cpu size={17} aria-hidden="true" />
@@ -153,7 +191,7 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
             <span>{t("setupCpu")}</span>
             <strong>{overview?.cpuCores ?? "—"}</strong>
           </div>
-          <div className="setup-ollama-status">
+          {mode !== "native" && <div className="setup-ollama-status">
             <span>
               {overview?.ollamaInstalled
                 ? t("setupOllamaInstalled")
@@ -169,8 +207,8 @@ export function SetupWizard({ settings, overview, busy, onComplete }: Props) {
               {t("setupInstalledModels")}:{" "}
               {overview?.installedModels.length ?? 0}
             </span>
-          </div>
-          {overview && !overview.ollamaInstalled && (
+          </div>}
+          {mode !== "native" && overview && !overview.ollamaInstalled && (
             <p className="setup-guidance">{t("setupInstallGuidance")}</p>
           )}
         </section>

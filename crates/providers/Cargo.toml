@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+native = ["dep:encoding_rs", "dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
+
 [dependencies]
 async-stream = "0.3"
 async-trait = "0.1"
+encoding_rs = { version = "0.8.35", optional = true }
 futures-util = "0.3"
+llama-cpp-2 = { version = "=0.1.161", default-features = false, optional = true }
+# Keep the FFI and safe wrapper on the same upstream revision.
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }

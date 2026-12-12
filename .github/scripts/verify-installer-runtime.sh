@@ -140,6 +140,9 @@ report_deps() {
     deps="$(dynamic_deps "$bin")"
     echo "  Dynamic dependencies of ${label}:"
     echo "$deps" | sed 's/^/    /'
+    if echo "$deps" | grep -Eqi '(^|/|@rpath/)(libllama|libggml)[^/]*\.(so([.][0-9]+)*|dylib)$'; then
+        fail "${label} depends on shared llama.cpp/GGML libraries; the CPU engine must be linked statically."
+    fi
     case "$platform" in
         linux)
             if echo "$deps" | grep -qi 'onnxruntime'; then
@@ -202,6 +205,9 @@ verify_windows_payload() {
         fail "rust-rag-desktop.exe is missing from the NSIS install root."
         return
     fi
+    if ! cmp -s apps/desktop/src-tauri/licenses/native-inference.txt "$install_root/THIRD-PARTY-NATIVE.txt"; then
+        fail "The bundled native inference license notices are missing or modified."
+    fi
 
     binaries=("$exe")
     for staged in "$staged_dir"/*.dll; do
@@ -233,6 +239,9 @@ verify_windows_payload() {
             case "$dependency" in
                 onnxruntime.dll)
                     fail "${bin##*/} imports onnxruntime.dll; the prebuilt static archive is expected."
+                    ;;
+                llama*.dll | ggml*.dll | libllama*.dll | libggml*.dll)
+                    fail "${bin##*/} imports ${dependency}; the CPU engine must be linked statically."
                     ;;
                 msvcp*.dll | vcruntime*.dll | concrt*.dll | vccorlib*.dll | mfc*.dll | atl[0-9]*.dll | vcomp*.dll)
                     if [ ! -f "$staged_dir/$dependency" ] || [ ! -f "$install_root/$dependency" ]; then

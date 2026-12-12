@@ -347,6 +347,61 @@ implementation; model files are never downloaded automatically.
   checklist in TESTING.md are pending for the application installer.
 - [ ] Verify the remaining platform installers and draft release workflow.
 
+## Phase 11 — On-device inference and embeddable SDK
+
+The project owner confirmed that the Phase 10 Windows installer builds and
+launches, multilingual-e5-small downloads, and PDF ingestion and indexing
+work on Windows. The native engine still requires its own installer check.
+
+### 11.1 — Native GGUF provider
+
+- [x] Add the CPU-first llama.cpp provider behind an opt-in Rust feature. The
+  desktop consumes the provider through the same RAG streaming interface as
+  Ollama and external providers.
+- [x] Select a local GGUF in setup or settings, configure Qwen3 thinking,
+  output limits, context and threads, and show loading and generation states.
+- [x] Use instance-owned workers and caches, model-load admission, idle
+  eviction, cancellation and UTF-8 streaming. Document runtime and model licenses.
+- [ ] Confirm a real Qwen3 GGUF run and clean-machine installation of the
+  integrated native build across the supported distribution targets.
+
+### 11.2 — Explicit local model management
+
+- [ ] Add an optional model catalog, user-approved downloads, published hashes,
+  resumable transfers, storage limits, license display and offline import.
+
+### 11.3 — Hardware acceleration and portability
+
+- [ ] Verify CPU compatibility and performance on x64 and ARM64. Introduce
+  separately built CUDA, Vulkan and Metal backends, measure memory and install
+  footprint, and keep CPU-only builds independent of GPU SDKs.
+
+### 11.4 — Stable Rust SDK
+
+- [ ] Publish independently selectable document processing, embeddings,
+  retrieval and inference components behind a documented Rust facade.
+- [ ] Specify instance lifecycle, storage ownership and migrations,
+  host-supplied memory and concurrency limits, logging and network policy,
+  streaming backpressure, cancellation and error contracts.
+- [ ] Keep the desktop as an SDK consumer and test independent engines and
+  storage roots in the same process.
+
+### 11.5 — Kotlin and Swift SDK bindings
+
+- [ ] Design UniFFI interfaces, lifecycle and async stream adapters. Verify
+  packaging and offline execution on Android and iOS ARM64.
+
+### 11.6 — Dart and C# SDK bindings
+
+- [ ] Design a versioned C ABI with explicit handle and buffer ownership,
+  cancellation, structured errors and Dart/C# packaging.
+
+### 11.7 — SDK distribution and compatibility
+
+- [ ] Publish reproducible SDK artifacts, examples, compatibility guarantees,
+  third-party dependency notices and model license guidance. Validate offline
+  use, upgrades, and host resource limits across the supported targets.
+
 ## Ongoing acceptance criteria
 
 - No mandatory cloud services, telemetry, paid dependencies, or hardcoded

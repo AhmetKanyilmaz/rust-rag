@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use rust_rag_providers::native::{DEFAULT_CONTEXT_WINDOW, NativeModelConfig};
 use rust_rag_providers::{GenerationSettings, ProviderKind};
 use rust_rag_retrieval::LocalEmbeddingModel;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,10 @@ pub struct DesktopSettings {
     pub provider: String,
     pub model: String,
     pub endpoint: String,
+    pub native_model_path: Option<PathBuf>,
+    pub native_threads: Option<usize>,
+    pub native_thinking: bool,
+    pub native_context_window: usize,
     pub embedding_model: String,
     pub top_k: usize,
     pub context_token_budget: usize,
@@ -44,6 +49,10 @@ impl Default for DesktopSettings {
             provider: "ollama".to_owned(),
             model: "qwen2.5:3b".to_owned(),
             endpoint: "http://127.0.0.1:11434".to_owned(),
+            native_model_path: None,
+            native_threads: None,
+            native_thinking: false,
+            native_context_window: DEFAULT_CONTEXT_WINDOW,
             embedding_model: "multilingual-e5-small".to_owned(),
             top_k: 5,
             context_token_budget: 4_096,
@@ -105,7 +114,26 @@ impl DesktopSettings {
         if self.model.trim().is_empty() || self.model.len() > 256 {
             return Err("model name must contain 1 to 256 characters".to_owned());
         }
-        validate_endpoint(&self.endpoint)?;
+        if provider == ProviderKind::Native {
+            let path = self
+                .native_model_path
+                .as_deref()
+                .ok_or_else(|| "select a local GGUF model".to_owned())?;
+            NativeModelConfig::validate_path(path).map_err(|error| error.to_string())?;
+            if self.max_output_tokens >= self.native_context_window {
+                return Err(
+                    "maximum output must be smaller than the native context window".to_owned(),
+                );
+            }
+        } else {
+            validate_endpoint(&self.endpoint)?;
+        }
+        if self
+            .native_threads
+            .is_some_and(|threads| !(1..=256).contains(&threads))
+        {
+            return Err("native CPU threads must be between 1 and 256".to_owned());
+        }
         self.embedding_kind()?;
         self.performance_profile()?;
         if let Some(custom) = self.custom_performance() {
@@ -116,6 +144,7 @@ impl DesktopSettings {
         }
         if !(256..=65_536).contains(&self.context_token_budget)
             || !(256..=65_536).contains(&self.context_window)
+            || !(256..=65_536).contains(&self.native_context_window)
         {
             return Err("context limits must be between 256 and 65536 tokens".to_owned());
         }
@@ -238,6 +267,24 @@ pub fn provider_timeout() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_settings_are_offline_and_require_an_absolute_model_path() {
+        let mut settings = DesktopSettings {
+            provider: "native".to_owned(),
+            endpoint: String::new(),
+            ..DesktopSettings::default()
+        };
+        assert!(settings.validate().is_err());
+        settings.native_model_path = Some(PathBuf::from("https://example.invalid/model.gguf"));
+        assert!(settings.validate().is_err());
+        settings.native_model_path = Some(std::env::temp_dir().join("local.gguf"));
+        assert!(settings.validate().is_ok());
+        assert!(settings.provider_kind().unwrap().is_local());
+        assert_eq!(settings.native_context_window, 4_096);
+        settings.native_threads = Some(0);
+        assert!(settings.validate().is_err());
+    }
 
     #[test]
     fn defaults_are_local_and_validate() {

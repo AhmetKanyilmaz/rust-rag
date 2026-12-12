@@ -8,6 +8,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SetupWizard } from "./SetupWizard";
+import { bridge } from "../lib/bridge";
 import type { AppSettings, SystemOverview } from "../types";
 
 const settings: AppSettings = {
@@ -16,6 +17,10 @@ const settings: AppSettings = {
   provider: "ollama",
   model: "qwen2.5:3b",
   endpoint: "http://127.0.0.1:11434",
+  nativeModelPath: null,
+  nativeThreads: null,
+  nativeThinking: false,
+  nativeContextWindow: 4096,
   embeddingModel: "multilingual-e5-small",
   topK: 5,
   contextTokenBudget: 4096,
@@ -43,6 +48,30 @@ const overview: SystemOverview = {
 
 describe("SetupWizard", () => {
   afterEach(cleanup);
+
+  it("requires a selected GGUF for native setup and keeps it offline", async () => {
+    const select = vi.spyOn(bridge, "selectNativeModel").mockResolvedValue("C:/models/qwen.gguf");
+    try {
+      const onComplete = vi.fn().mockResolvedValue(undefined);
+      render(<SetupWizard settings={settings} overview={null} busy={false} onComplete={onComplete} />);
+      fireEvent.click(screen.getByRole("button", { name: /Native local/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+      expect(onComplete).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Select GGUF file" }));
+      await screen.findByText("C:/models/qwen.gguf");
+      fireEvent.click(screen.getByRole("button", { name: "Finish setup" }));
+      await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
+      expect(onComplete.mock.calls[0][0]).toMatchObject({
+        provider: "native",
+        nativeModelPath: "C:/models/qwen.gguf",
+        nativeContextWindow: 4096,
+        offlineMode: true,
+      });
+      expect(onComplete.mock.calls[0][1]).toBeUndefined();
+    } finally {
+      select.mockRestore();
+    }
+  });
 
   it("completes local setup without enabling external access", async () => {
     const onComplete = vi.fn().mockResolvedValue(undefined);

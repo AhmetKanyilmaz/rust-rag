@@ -187,6 +187,41 @@ toolchain used for validation is Rust 1.100.1.
 
 ## Desktop setup and model management
 
+### Native GGUF inference
+
+The provider crate's optional `native` feature exposes `NativeEngine`,
+`NativeModelConfig` and `NativeProvider`. The engine owns a bounded queue and
+a single blocking worker. Each instance keeps one resident weight set, makes
+a fresh context per request and drops idle weights at its configured deadline.
+llama.cpp's process-wide initialization is shared because the upstream library
+requires it. Models, KV state, configuration, cancellation and events belong
+to the individual engine or request.
+
+Hosts supply the absolute GGUF path, CPU threads, optional memory admission
+budget, idle timeout and phase observer. Independent engines can optionally
+share a host-owned model-load gate. Generation uses the existing
+`LlmProvider` API and can be cancelled during model loading, between prompt
+batches and between sampled tokens. Dropping the stream also cancels work.
+Qwen3 ChatML treats role delimiters separately from untrusted prompt text.
+Hybrid Qwen3 templates support an explicit thinking switch. Reasoning blocks
+are filtered before streaming answer text or preserving citations. Partial
+UTF-8 sequences are retained across token boundaries.
+
+The native provider uses filesystem access and invokes no network client.
+Direct URLs and UNC paths are rejected. The engine relies on the host to
+select trusted local files and to control OS-mounted filesystems. A request
+that exceeds the estimated memory budget fails before load. A context
+allocation failure also surfaces as an error. The estimate cannot impose a
+hard OS memory limit. A model that fails native parsing returns an error
+without trying another provider or downloading a replacement.
+
+The Tauri desktop owns its engine through application state and uses the Rust
+stream through the existing retrieval and conversation code. Setup and
+settings support a local file picker. The desktop default native context
+is 4096 tokens. Existing performance profiles supply CPU and memory defaults.
+The Rust interface has no Tauri dependency. Storage, broader host policy,
+and UniFFI/C ABI bindings are planned in ROADMAP.md.
+
 - The first-run wizard is English/Turkish and defaults to local Ollama with
   offline mode enabled. Selecting an external API requires provider selection,
   explicit disclosure confirmation, and a user-supplied key; the key is saved

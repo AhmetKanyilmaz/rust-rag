@@ -10,6 +10,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderKind {
+    Native,
     Ollama,
     OpenAi,
     Gemini,
@@ -18,7 +19,8 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Native,
         Self::Ollama,
         Self::OpenAi,
         Self::Gemini,
@@ -28,6 +30,7 @@ impl ProviderKind {
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Ollama => "ollama",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
@@ -37,7 +40,7 @@ impl ProviderKind {
     }
 
     pub fn is_local(self) -> bool {
-        self == Self::Ollama
+        matches!(self, Self::Native | Self::Ollama)
     }
 }
 
@@ -52,13 +55,14 @@ impl FromStr for ProviderKind {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "native" => Ok(Self::Native),
             "ollama" => Ok(Self::Ollama),
             "openai" => Ok(Self::OpenAi),
             "gemini" => Ok(Self::Gemini),
             "anthropic" => Ok(Self::Anthropic),
             "openai-compatible" => Ok(Self::OpenAiCompatible),
             _ => Err(LlmError::Configuration(format!(
-                "unknown provider '{value}'; use ollama, openai, gemini, anthropic, or openai-compatible"
+                "unknown provider '{value}'; use native, ollama, openai, gemini, anthropic, or openai-compatible"
             ))),
         }
     }
@@ -80,6 +84,9 @@ impl ProviderConfig {
         api_key: Option<String>,
         timeout: Duration,
     ) -> Result<Self, LlmError> {
+        if kind == ProviderKind::Native {
+            return Err(native_requires_configuration());
+        }
         let endpoint = endpoint.trim_end_matches('/').to_owned();
         if endpoint.is_empty() {
             return Err(LlmError::Configuration(
@@ -103,7 +110,7 @@ impl ProviderConfig {
             ProviderKind::OpenAi => Some("OpenAI"),
             ProviderKind::Gemini => Some("Gemini"),
             ProviderKind::Anthropic => Some("Anthropic"),
-            ProviderKind::Ollama | ProviderKind::OpenAiCompatible => None,
+            ProviderKind::Native | ProviderKind::Ollama | ProviderKind::OpenAiCompatible => None,
         } && api_key.is_none()
         {
             return Err(LlmError::Configuration(format!(
@@ -122,6 +129,7 @@ impl ProviderConfig {
     pub fn from_env(kind: ProviderKind, model_override: Option<&str>) -> Result<Self, LlmError> {
         let (endpoint_variable, model_variable, default_endpoint, default_model, key_variable) =
             match kind {
+                ProviderKind::Native => return Err(native_requires_configuration()),
                 ProviderKind::Ollama => (
                     "OLLAMA_BASE_URL",
                     "OLLAMA_MODEL",
@@ -217,6 +225,7 @@ impl ProviderConfig {
 
     pub fn create_provider(self) -> Result<Box<dyn LlmProvider>, LlmError> {
         match self.kind {
+            ProviderKind::Native => Err(native_requires_configuration()),
             ProviderKind::Ollama => Ok(Box::new(OllamaProvider::new(
                 self.endpoint,
                 self.model,
@@ -275,9 +284,16 @@ impl ProviderConfig {
             ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
             ProviderKind::OpenAiCompatible => "OPENAI_COMPATIBLE_BASE_URL",
             ProviderKind::Ollama => return true,
+            ProviderKind::Native => return false,
         };
         std::env::var(key).is_ok_and(|value| !value.trim().is_empty())
     }
+}
+
+fn native_requires_configuration() -> LlmError {
+    LlmError::Configuration(
+        "native inference requires an explicit engine and local GGUF path".to_owned(),
+    )
 }
 
 fn is_loopback_endpoint(endpoint: &str) -> bool {

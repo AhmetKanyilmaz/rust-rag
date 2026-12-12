@@ -68,10 +68,11 @@ Prerequisites: Rust 1.100.1 (or a compatible toolchain; MSRV is 1.88), Node.js
 
 ```sh
 # Linux (Debian/Ubuntu)
-sudo apt-get install build-essential pkg-config libssl-dev libgtk-3-dev \
+sudo apt-get install build-essential pkg-config libssl-dev cmake clang libclang-dev libgtk-3-dev \
   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libfuse2
 
-# Windows: "Desktop development with C++" from the Visual Studio Build Tools.
+# Windows: "Desktop development with C++" from the Visual Studio Build Tools,
+#          CMake for that Visual Studio generator, and LLVM/libclang.
 #         The Tauri CLI downloads WiX and NSIS automatically.
 # macOS:   xcode-select --install
 ```
@@ -99,6 +100,25 @@ so MSI and DEB are never produced or published.
 
 The target machine needs **no Rust, Node.js, Python or Git**. The runtime pieces
 are resolved at package time:
+
+The native GGUF provider uses `llama-cpp-2` and `llama-cpp-sys-2` at exactly
+`0.1.161`. Builders need CMake, a C++ compiler and libclang for bindgen.
+On Linux install `cmake clang libclang-dev` alongside the other build
+packages. On Windows set `LIBCLANG_PATH` to the LLVM bin directory if it is
+outside the default search path. macOS uses the Xcode toolchain's libclang.
+The Windows installer job checks for Visual Studio 2022 17.14 or newer with
+the x64 C++ toolset, a matching CMake generator, and libclang.
+The repository's Cargo and CMake configuration builds the CPU engine
+statically with portable CPU settings and no CUDA, Vulkan, OpenMP or Metal
+compute requirement. Apple builds may link stock macOS frameworks through
+the upstream binding. An SDK host building outside this workspace controls
+its own native toolchain and equivalent build flags.
+
+Each installer carries `THIRD-PARTY-NATIVE.txt` and uses the existing
+platform runtime checks. The Windows audit also checks the packaged notice
+and rejects shared llama.cpp/GGML dependencies. End users select an existing
+GGUF file in the app. Model weights have their own license and provenance,
+independent of the inference engine. No model files are supplied in a bundle.
 
 | Platform | Handled automatically | Still required on the host |
 | --- | --- | --- |

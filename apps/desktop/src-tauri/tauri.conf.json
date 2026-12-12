@@ -31,6 +31,9 @@
     "targets": "all",
     "category": "Utility",
     "shortDescription": "Local-first retrieval-augmented generation",
+    "resources": {
+      "licenses/native-inference.txt": "THIRD-PARTY-NATIVE.txt"
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper",

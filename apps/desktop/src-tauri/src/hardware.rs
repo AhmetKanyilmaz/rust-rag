@@ -696,6 +696,32 @@ fn detect_memory(system: &System) -> MemoryInfo {
     }
 }
 
+pub(crate) fn native_cpu_limits(
+    profile: PerformanceProfile,
+    custom: Option<CustomPerformanceTuning>,
+    threads: Option<usize>,
+) -> Result<(usize, Option<u64>), String> {
+    let mut system = System::new();
+    system.refresh_memory();
+    let cpu = detect_cpu(&system);
+    let logical = cpu.logical_cores.unwrap_or(1);
+    let physical = cpu.physical_cores.unwrap_or(logical).min(logical);
+    let automatic = match profile {
+        PerformanceProfile::Economy => physical.div_ceil(2),
+        PerformanceProfile::Performance => logical,
+        PerformanceProfile::Balanced | PerformanceProfile::Custom => physical,
+    };
+    let reserve = u64::from(profile.tuning(custom)?.memory_reserve_percent);
+    let memory = detect_memory(&system);
+    let budget = memory
+        .total_bytes
+        .map(|total| total.saturating_sub(total / 100 * reserve));
+    Ok((
+        threads.unwrap_or(automatic).min(logical).clamp(1, 256),
+        budget,
+    ))
+}
+
 /// Record a non-fatal probe message exactly once.
 fn push_probe_note(notes: &mut Vec<String>, message: &str) {
     if !notes.iter().any(|note| note == message) {

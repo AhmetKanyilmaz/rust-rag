@@ -62,6 +62,7 @@ type ConversationTurn = {
   status: ConversationMessage["status"];
   error: string | null;
   generationId: string;
+  nativeStage?: "nativeLoading" | "nativeGenerating";
 };
 
 type Conversation = {
@@ -76,6 +77,10 @@ const initialSettings: AppSettings = {
   provider: "ollama",
   model: "qwen2.5:3b",
   endpoint: "http://127.0.0.1:11434",
+  nativeModelPath: null,
+  nativeThreads: null,
+  nativeThinking: false,
+  nativeContextWindow: 4096,
   embeddingModel: "multilingual-e5-small",
   topK: 5,
   contextTokenBudget: 4096,
@@ -908,6 +913,7 @@ export default function App() {
           question: value,
           confirmRemote: !endpointIsRemote(settings.endpoint) || remoteConfirmed,
           model: activeModel,
+          provider: settings.provider,
         },
         (event) => handleChatEvent(event, chatId, turnId),
       );
@@ -924,6 +930,12 @@ export default function App() {
 
   function handleChatEvent(event: ChatEvent, chatId: string, turnId: string) {
     switch (event.kind) {
+      case "nativeLoading":
+      case "nativeGenerating": {
+        const nativeStage = event.kind;
+        updateTurn(chatId, turnId, (turn) => ({ ...turn, nativeStage }));
+        break;
+      }
       case "text":
         updateTurn(chatId, turnId, (turn) => ({
           ...turn,
@@ -1233,7 +1245,7 @@ export default function App() {
                                 <span />
                                 <span />
                                 <span />
-                                <span>{t("thinking")}</span>
+                                <span>{t(turn.nativeStage ?? "thinking")}</span>
                               </div>
                             ) : null}
                             {turn.insufficientEvidence && (
@@ -1331,11 +1343,13 @@ export default function App() {
                       <span className="sr-only">{t("model")}</span>
                       <input
                         list="provider-models"
-                        value={activeModel}
+                        value={settings.provider === "native"
+                          ? (settings.nativeModelPath?.split(/[\\/]/).at(-1) ?? "")
+                          : activeModel}
                         onChange={(event) => setActiveModel(event.target.value)}
                         aria-label={t("model")}
                         maxLength={256}
-                        disabled={isGenerating}
+                        disabled={isGenerating || settings.provider === "native"}
                       />
                       <datalist id="provider-models">
                         {[settings.model, ...availableProviderModels]
@@ -1511,6 +1525,10 @@ function settingsFromResponse(response: SettingsResponse): AppSettings {
     provider: response.provider,
     model: response.model,
     endpoint: response.endpoint,
+    nativeModelPath: response.nativeModelPath,
+    nativeThreads: response.nativeThreads,
+    nativeThinking: response.nativeThinking,
+    nativeContextWindow: response.nativeContextWindow,
     embeddingModel: response.embeddingModel,
     topK: response.topK,
     contextTokenBudget: response.contextTokenBudget,
@@ -1593,7 +1611,8 @@ function endpointIsRemote(endpoint: string): boolean {
 }
 
 function isRemoteSettings(settings: AppSettings): boolean {
-  return settings.provider !== "ollama" || endpointIsRemote(settings.endpoint);
+  return settings.provider !== "native" &&
+    (settings.provider !== "ollama" || endpointIsRemote(settings.endpoint));
 }
 
 function pageTitle(page: Page, locale: AppSettings["locale"]): string {

@@ -117,7 +117,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev \
+            build-essential pkg-config libssl-dev cmake clang libclang-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev librsvg2-dev libxdo-dev libfuse2
 
@@ -131,6 +131,41 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # dtolnay/rust-toolchain master
         with:
           toolchain: "1.100.1"
+
+      - name: Verify Windows native build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsJson = & $vswhere -latest -products '*' -version '[17.14,)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -format json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not query the Visual Studio installation.' }
+          $vs = ($vsJson | Out-String | ConvertFrom-Json -NoEnumerate)[0]
+          if (!$vs) {
+            throw 'The runner needs Visual Studio 2022 17.14 or newer with the x64 C++ toolset.'
+          }
+          $vsMajor = ([version]$vs.installationVersion).Major
+          $cmakeHelp = cmake --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $cmakeHelp -notmatch "Visual Studio $vsMajor ") {
+            throw 'The runner needs a CMake version supporting its Visual Studio generator.'
+          }
+          cmake --version
+          Write-Host "Visual Studio ${vsMajor} with x64 MSVC: $($vs.installationPath)"
+          $clang = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path (Join-Path $clang 'libclang.dll'))) {
+            $clang = Join-Path $vs.installationPath 'VC/Tools/Llvm/x64/bin'
+            if (!(Test-Path (Join-Path $clang 'libclang.dll'))) {
+              throw 'The runner needs LLVM/libclang for llama-cpp-sys-2 bindgen.'
+            }
+          }
+          "LIBCLANG_PATH=$clang" >> $env:GITHUB_ENV
+
+      - name: Locate macOS libclang
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          clang_lib="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$clang_lib/libclang.dylib"
+          echo "LIBCLANG_PATH=$clang_lib" >> "$GITHUB_ENV"
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2

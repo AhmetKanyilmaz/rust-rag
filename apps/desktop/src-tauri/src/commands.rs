@@ -11,6 +11,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rust_rag_application::{AnswerEvent, ChatTurn, Citation, RagAnswer, RagOptions, answer_stream};
 use rust_rag_ingestion::{IngestionConfig, ingest_bytes, ingest_file};
+use rust_rag_providers::native::{NativeEngine, NativeModelConfig, NativeStage};
 use rust_rag_providers::{
     GenerationSettings, LlmProvider, OllamaProvider, ProviderConfig, ProviderKind,
     cancellation_token,
@@ -261,6 +262,7 @@ pub struct ChatRequest {
     pub question: String,
     pub confirm_remote: bool,
     pub model: String,
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -349,7 +351,7 @@ pub async fn save_settings(
     settings.validate()?;
     let provider = settings.provider_kind()?;
     if api_key.is_some() && provider.is_local() {
-        return Err("Ollama does not use a remote API key".to_owned());
+        return Err("local providers do not use a remote API key".to_owned());
     }
     let current_embedding_model = settings_lock(&state)?.embedding_model.clone();
     if current_embedding_model != settings.embedding_model {
@@ -417,7 +419,7 @@ pub async fn save_settings(
 pub async fn remove_api_key(state: State<'_, AppState>) -> Result<(), String> {
     let provider = settings_lock(&state)?.provider_kind()?;
     if provider.is_local() {
-        return Err("Ollama does not use a remote API key".to_owned());
+        return Err("local providers do not use a remote API key".to_owned());
     }
     tauri::async_runtime::spawn_blocking(move || settings::remove_api_key(provider))
         .await
@@ -1100,11 +1102,15 @@ pub async fn list_embedding_models(
 pub async fn get_system_overview(state: State<'_, AppState>) -> Result<SystemOverview, String> {
     let settings = settings_lock(&state)?.clone();
     let data_dir = state.data_dir.clone();
-    let endpoint = management_endpoint(&settings);
-    let (ollama_installed, ollama_version) =
+    let probe_ollama = settings.provider_kind()? != ProviderKind::Native;
+    let endpoint = probe_ollama.then(|| management_endpoint(&settings));
+    let (ollama_installed, ollama_version) = if probe_ollama {
         tauri::async_runtime::spawn_blocking(detect_ollama_installation)
             .await
-            .map_err(|_| "Ollama installation check worker failed".to_owned())?;
+            .map_err(|_| "Ollama installation check worker failed".to_owned())?
+    } else {
+        (false, None)
+    };
 
     let mut system = System::new_all();
     system.refresh_memory();
@@ -1114,7 +1120,7 @@ pub async fn get_system_overview(state: State<'_, AppState>) -> Result<SystemOve
         .map_err(|_| "available CPU count could not be determined".to_owned())?;
 
     let (ollama_running, installed_models, ollama_error) = match endpoint {
-        Ok(endpoint) => {
+        Some(Ok(endpoint)) => {
             let client = management_client()?;
             let tags_url = endpoint
                 .join("api/tags")
@@ -1139,7 +1145,8 @@ pub async fn get_system_overview(state: State<'_, AppState>) -> Result<SystemOve
                 ),
             }
         }
-        Err(error) => (false, Vec::new(), Some(error)),
+        Some(Err(error)) => (false, Vec::new(), Some(error)),
+        None => (false, Vec::new(), None),
     };
 
     Ok(SystemOverview {
@@ -1228,6 +1235,7 @@ pub async fn apply_performance_profile(
         next.custom_gpu_layers = custom_performance.and_then(|custom| custom.gpu_layers);
         // Apply the profile's effective context budget to the persisted setting.
         next.context_token_budget = effective_context.clamp(256, 65_536);
+        next.native_context_window = next.context_token_budget;
         next.validate()?;
         next
     };
@@ -1522,7 +1530,7 @@ pub async fn check_provider(
     confirm_remote: bool,
 ) -> Result<ProviderStatus, String> {
     let settings = settings_lock(&state)?.clone();
-    let provider = create_provider(&settings)?;
+    let provider = create_provider(&settings, &state, None)?;
     authorize_endpoint(
         provider.endpoint_is_remote(),
         settings.offline_mode,
@@ -1585,18 +1593,31 @@ pub async fn start_chat(
 ) -> Result<String, String> {
     validate_chat_request(&request)?;
     let mut settings = settings_lock(&state)?.clone();
-    if request.model.trim().is_empty() || request.model.len() > 256 {
-        return Err("model name must contain 1 to 256 characters".to_owned());
+    if request
+        .provider
+        .as_ref()
+        .is_some_and(|provider| provider != &settings.provider)
+    {
+        return Err("save the selected generation provider before sending a question".to_owned());
     }
-    settings.model = request.model.clone();
-    let provider = create_provider(&settings)?;
+    if settings.provider_kind()? != ProviderKind::Native {
+        if request.model.trim().is_empty() || request.model.len() > 256 {
+            return Err("model name must contain 1 to 256 characters".to_owned());
+        }
+        settings.model = request.model.clone();
+    }
+    let generation_id = request.generation_id.clone();
+    let provider = create_provider(
+        &settings,
+        &state,
+        Some((app.clone(), generation_id.clone())),
+    )?;
     authorize_endpoint(
         provider.endpoint_is_remote(),
         settings.offline_mode,
         request.confirm_remote,
         "sending this question",
     )?;
-    let generation_id = request.generation_id.clone();
     let cancellation = cancellation_token();
     let jobs = std::sync::Arc::clone(&state.jobs);
     {
@@ -1951,9 +1972,56 @@ fn process_ollama_pull_line(
     Ok(*succeeded)
 }
 
-fn create_provider(settings: &DesktopSettings) -> Result<Box<dyn LlmProvider>, String> {
+fn create_provider(
+    settings: &DesktopSettings,
+    state: &AppState,
+    events: Option<(AppHandle, String)>,
+) -> Result<Box<dyn LlmProvider>, String> {
     settings.validate()?;
     let kind = settings.provider_kind()?;
+    if kind == ProviderKind::Native {
+        let path = settings
+            .native_model_path
+            .clone()
+            .ok_or("select a local GGUF model")?;
+        let (threads, budget) = crate::hardware::native_cpu_limits(
+            settings.performance_profile()?,
+            settings.custom_performance(),
+            settings.native_threads,
+        )?;
+        let mut config = NativeModelConfig::new(path)
+            .and_then(|config| config.with_threads(threads))
+            .map_err(|error| error.to_string())?
+            .with_thinking(settings.native_thinking);
+        if let Some(budget) = budget {
+            config = config.with_memory_budget(budget);
+        }
+        let engine = state
+            .native_engine
+            .get_or_init(|| NativeEngine::new(std::time::Duration::from_secs(120)))
+            .as_ref()
+            .map_err(|error| error.to_string())?;
+        let provider = engine.provider(config);
+        return Ok(Box::new(if let Some((app, generation_id)) = events {
+            provider.with_status(move |stage| {
+                let _ = emit_chat(
+                    &app,
+                    ChatEvent {
+                        generation_id: generation_id.clone(),
+                        kind: match stage {
+                            NativeStage::Loading => "nativeLoading",
+                            NativeStage::Generating => "nativeGenerating",
+                        },
+                        text: None,
+                        answer: None,
+                        error: None,
+                    },
+                );
+            })
+        } else {
+            provider
+        }));
+    }
     let api_key = if kind.is_local() {
         None
     } else {
@@ -2894,7 +2962,11 @@ fn run_chat(job: ChatGenerationJob<'_>) -> Result<(), String> {
             },
             context_token_budget: settings.context_token_budget,
             generation: GenerationSettings {
-                context_window: settings.context_window,
+                context_window: if settings.provider_kind()? == ProviderKind::Native {
+                    settings.native_context_window
+                } else {
+                    settings.context_window
+                },
                 max_output_tokens: settings.max_output_tokens,
                 temperature: settings.temperature,
             },
@@ -3144,6 +3216,7 @@ mod tests {
             question: "What is in the document?".to_owned(),
             confirm_remote: false,
             model: "qwen2.5:3b".to_owned(),
+            provider: None,
         };
         assert!(validate_chat_request(&request).is_ok());
         assert!(valid_generation_id("valid_id-1"));

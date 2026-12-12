@@ -5,9 +5,10 @@ mod settings;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rust_rag_providers::CancellationToken;
+use rust_rag_providers::native::NativeEngine;
 use rust_rag_retrieval::{EmbeddingRuntime, Store};
 use settings::DesktopSettings;
 use tauri::{Manager, Wry};
@@ -21,6 +22,7 @@ pub(crate) struct AppState {
     download_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     /// One reusable embedding provider per process; never downloads weights.
     embedding_runtime: Arc<EmbeddingRuntime>,
+    native_engine: OnceLock<Result<NativeEngine, rust_rag_providers::LlmError>>,
     /// Hardware-bounded batch size applied to the resident provider.
     embedding_batch_size: Arc<AtomicUsize>,
 }
@@ -44,6 +46,7 @@ impl AppState {
             jobs: Arc::default(),
             download_jobs: Arc::default(),
             embedding_runtime: Arc::new(EmbeddingRuntime::new()),
+            native_engine: OnceLock::new(),
             embedding_batch_size: Arc::new(AtomicUsize::new(embedding_batch_size)),
         }
     }

@@ -399,9 +399,17 @@ async fn provider_timeouts_are_distinct_from_connection_errors() {
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("unused socket should bind");
-    let address = listener.local_addr().expect("unused address should exist");
-    drop(listener);
+        .expect("mock socket should bind");
+    let address = listener.local_addr().expect("mock address should exist");
+    // Close an established connection without an HTTP response. A refused
+    // TCP connection can take longer than the HTTP timeout on Windows.
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("request should arrive");
+        socket
+            .read_exact(&mut [0])
+            .await
+            .expect("request should start");
+    });
     let provider = OpenAiCompatibleProvider::new(
         format!("http://{address}/v1"),
         "mock-model",
@@ -415,4 +423,5 @@ async fn provider_timeouts_are_distinct_from_connection_errors() {
             provider: "OpenAI-compatible endpoint"
         })
     ));
+    server.await.expect("connection mock should finish");
 }

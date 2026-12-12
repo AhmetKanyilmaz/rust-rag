@@ -507,7 +507,10 @@ async fn providers_command(arguments: &[OsString]) -> Result<(), Box<dyn Error>>
     };
     match action {
         "list" if arguments.len() == 1 => {
-            for kind in ProviderKind::ALL {
+            for kind in ProviderKind::ALL
+                .into_iter()
+                .filter(|kind| *kind != ProviderKind::Native)
+            {
                 let mode = if kind.is_local() { "local" } else { "remote" };
                 let status = if ProviderConfig::is_configured(kind) {
                     "configured"

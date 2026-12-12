@@ -3,6 +3,8 @@
 mod config;
 mod error;
 mod http;
+#[cfg(feature = "native")]
+pub mod native;
 mod ollama;
 mod remote;
 mod types;

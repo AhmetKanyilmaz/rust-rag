@@ -1,6 +1,7 @@
 export type Page = "chat" | "documents" | "models" | "settings";
 
 export type ProviderId =
+  | "native"
   | "ollama"
   | "openai"
   | "gemini"
@@ -13,6 +14,10 @@ export type AppSettings = {
   provider: ProviderId;
   model: string;
   endpoint: string;
+  nativeModelPath: string | null;
+  nativeThreads: number | null;
+  nativeThinking: boolean;
+  nativeContextWindow: number;
   embeddingModel: string;
   topK: number;
   contextTokenBudget: number;
@@ -271,9 +276,11 @@ export type ChatRequest = {
   question: string;
   confirmRemote: boolean;
   model: string;
+  provider?: ProviderId;
 };
 
 export type ChatEvent =
+  | { generationId: string; kind: "nativeLoading" | "nativeGenerating" }
   | { generationId: string; kind: "text"; text: string }
   | { generationId: string; kind: "completed"; answer: RagAnswer }
   | { generationId: string; kind: "stopped" }
