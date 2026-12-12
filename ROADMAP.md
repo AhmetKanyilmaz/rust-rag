@@ -278,11 +278,9 @@ implementation; model files are never downloaded automatically.
   publishing manual without storing API keys or model weights.
 - [x] Document the build and release procedure, checksum verification, ONNX
   Runtime requirements, and unsigned installer limitations in `RELEASE.md`.
-- [ ] Run the CI, packaging, and release workflows on GitHub Actions and record
-  the first real results; only workflow syntax was validated locally
-  (`actionlint`, YAML parsing, `bash -n`, and a manual run of the FastEmbed/ONNX
-  Runtime verification script). No CI pass, release build, or release has been
-  claimed.
+- [x] Run and record CI on GitHub Actions. Run `48841874702` was the first
+  successful CI run. Packaging and draft workflow verification are tracked in
+  Phase 10.2.
 
 ### Phase 10.2 — Simplified distribution and real CI builds
 
@@ -312,13 +310,14 @@ implementation; model files are never downloaded automatically.
   shipped binary depends on `onnxruntime.dll`/`libonnxruntime.so`/
   `libonnxruntime.dylib`, or if a macOS build links outside system paths and
   `@executable_path`/`@rpath`.
-- [x] Verify the Windows MSVC runtime packaging end to end:
-  `stage-msvc-runtime.sh` copies the official AMD64 redistributable DLLs from the
-  runner's Visual Studio install (architecture and size checked, license text
-  kept, directory git-ignored), and the audit requires every DLL imported by
-  `rust-rag-desktop.exe` to be staged next to the executable and present at the
-  install root of the NSIS payload (7-Zip listing). Run `48855416907` exposed the
-  missing DLLs; the audit was tightened rather than relaxed.
+- [x] Fix Windows app-local VC++ runtime staging and audit. Run
+  `48855416907` at `bb67ef4` exposed four missing VC++ v14 DLLs.
+  Commit `1ccd238` added the Windows resource overlay and official DLL
+  staging. The follow-up handles the actual Visual Studio x64 directory layout,
+  spaces in paths, and small AMD64 redistributables. It extracts the NSIS
+  installer and checks the packaged binaries and CRT imports. The workflow
+  collects one installer, and Windows tests cover both valid and invalid test
+  packages. See TESTING.md.
 - [x] Add `.github/scripts/verify-installer-runtime.sh`: checks the expected
   installer exists and is not truncated, no model weights are packaged, the
   dynamic dependency list of the shipped binary is printed, the Windows WebView2
@@ -341,24 +340,12 @@ implementation; model files are never downloaded automatically.
   `target/`, `node_modules/` and `dist/` untracked, and document exactly which
   files belong to the Phase 9.3 commit and which belong to the Phase 10.1/10.2
   packaging commit in `RELEASE.md`.
-- [ ] Run the CI, Windows packaging and release workflows on GitHub Actions and
-  record the first real results, including the Windows `objdump`/macOS `otool`
-  branches of the installer audit; no CI pass, release build, or release has been
-  claimed, and nothing was committed, pushed, tagged or published.
-  Progress: the first real `CI` run (`48827319645`, commit `cdc7675`) passed the
-  hygiene and frontend jobs and failed the Rust job on the unsupported
-  `build.windows.staticVCRuntime` config key, which was fixed by the follow-up
-  `fix(ci)` commit. The second run (`48841874702`, commit `7063061`) passed all
-  three jobs — hygiene, frontend, and Rust including fmt, check, Clippy with
-  `-D warnings`, the full test suite and the FastEmbed/ONNX Runtime verification —
-  so real CI is green. The Windows packaging job then ran as `48855416907` and
-  failed the installer runtime audit because the executable imports
-  `MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`
-  while nothing shipped them; that packaging defect is fixed by staging the
-  official x64 redistributable DLLs from the runner's Visual Studio install and
-  shipping them as bundle resources, with the audit now verifying both the staged
-  files and the NSIS payload. A green Windows packaging run is still outstanding,
-  and no release build, tag or release exists yet.
+- [ ] Verify the production Windows installer on GitHub Actions and in a
+  clean Windows x64 VM. CI passed in runs `48841874702` and `48845249612`.
+  Windows packaging run `48855416907` is the only observed packaging run and
+  predates the fix. The Windows artifact audit and the clean installation
+  checklist in TESTING.md are pending for the application installer.
+- [ ] Verify the remaining platform installers and draft release workflow.
 
 ## Ongoing acceptance criteria
 

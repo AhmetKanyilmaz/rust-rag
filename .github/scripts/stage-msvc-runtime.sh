@@ -5,7 +5,7 @@
 # Why this is needed: on the Windows runner the executable links the *dynamic*
 # MSVC runtime, so it imports MSVCP140.dll, MSVCP140_1.dll, VCRUNTIME140.dll and
 # VCRUNTIME140_1.dll (the toolchain and ONNX Runtime's static archive are built
-# with /MD). Tauri's `build.windows.staticVCRuntime` and
+# against the dynamic CRT). Tauri's `build.windows.staticVCRuntime` and
 # `bundle.windows.bundleVCRuntime` keys are not supported by the pinned
 # tauri-build/tauri-utils crates, so the DLLs are shipped as Tauri bundle
 # resources instead: `tauri.windows.conf.json` maps `msvc-runtime/*.dll` to the
@@ -21,20 +21,20 @@ set -euo pipefail
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 dest_dir="${1:-${root_dir}/apps/desktop/src-tauri/msvc-runtime}"
 
-# CRT DLLs a C++ application may import. Copying the full set keeps the bundle
-# correct if a dependency starts importing another module; the audit only
-# requires the ones actually imported.
+# Direct imports observed in the Windows packaging run.
 required_dlls=(
     msvcp140.dll
     msvcp140_1.dll
-    msvcp140_2.dll
-    msvcp140_atomic_wait.dll
-    msvcp140_codecvt_ids.dll
     vcruntime140.dll
     vcruntime140_1.dll
 )
 optional_dlls=(
+    msvcp140_2.dll
+    msvcp140_atomic_wait.dll
+    msvcp140_codecvt_ids.dll
     concrt140.dll
+    vccorlib140.dll
+    vcruntime140_threads.dll
 )
 
 fail() {
@@ -55,20 +55,22 @@ case "$(uname -s)" in
 esac
 
 # PE machine type must be AMD64 (0x8664 = 34404) for an x64 build.
-pe_machine() {
-    local file="$1" pe_offset machine
+verify_x64_dll() {
+    local file="$1" pe_offset header
+    [ "$(od -An -t x1 -N 2 "$file" | tr -d ' \n')" = "4d5a" ] || return 1
     pe_offset="$(od -An -t u4 -j 60 -N 4 "$file" | tr -d ' ')"
     [ -n "$pe_offset" ] || return 1
-    machine="$(od -An -t u2 -j $((pe_offset + 4)) -N 2 "$file" | tr -d ' ')"
-    echo "$machine"
+    header="$(od -An -t x1 -j "$pe_offset" -N 6 "$file" | tr -d ' \n')"
+    [ "$header" = "504500006486" ]
 }
 
 echo "Staging MSVC x64 redistributable DLLs"
 
 # ------------------------------------------------------ locate the CRT files ---
 redist_dir=""
-if [ -n "${VCToolsRedistDir:-}" ] && [ -d "$VCToolsRedistDir" ]; then
+if [ -n "${VCToolsRedistDir:-}" ]; then
     redist_dir="$(cygpath -u "$VCToolsRedistDir" 2>/dev/null || echo "$VCToolsRedistDir")"
+    [ -d "$redist_dir" ] || fail "VCToolsRedistDir does not exist: $redist_dir"
     info "using VCToolsRedistDir"
 fi
 
@@ -101,73 +103,38 @@ fi
 [ -n "$redist_dir" ] && [ -d "$redist_dir" ] \
     || fail "Could not locate the Visual Studio MSVC redistributable directory. Install the 'Desktop development with C++' workload."
 
-# Newest version directory that actually contains an x64 CRT folder.
+# VCToolsRedistDir can point directly to a version directory. For the
+# Visual Studio install root, inspect version directories newest first.
 crt_dir=""
-redist_version_dir=""
-for version_dir in $(ls -1d "$redist_dir"/*/ 2>/dev/null | sort -rV); do
-    for crt_name in Microsoft.VC143.CRT Microsoft.VC142.CRT; do
-        if [ -d "${version_dir}${crt_name}/x64" ]; then
-            crt_dir="${version_dir}${crt_name}/x64"
-            redist_version_dir="$version_dir"
+while IFS= read -r version_dir; do
+    for candidate in "$version_dir"/x64/Microsoft.VC14*.CRT; do
+        if [ -d "$candidate" ]; then
+            crt_dir="$candidate"
             break 2
         fi
     done
-done
+done < <(printf '%s\n' "$redist_dir"/* | sort -rV; printf '%s\n' "$redist_dir")
 
-[ -n "$crt_dir" ] || fail "No Microsoft.VC14* CRT x64 folder found under ${redist_dir}."
+[ -n "$crt_dir" ] || fail "No x64/Microsoft.VC14*.CRT folder found under ${redist_dir}."
 info "CRT source: ${crt_dir}"
 
 # ----------------------------------------------------------------- stage ---
-rm -rf "$dest_dir"
-mkdir -p "$dest_dir"
-
-missing=()
 for dll in "${required_dlls[@]}"; do
-    if [ -f "${crt_dir}/${dll}" ]; then
-        cp "${crt_dir}/${dll}" "${dest_dir}/${dll}"
-    else
-        missing+=("$dll")
-    fi
-done
-for dll in "${optional_dlls[@]}"; do
-    if [ -f "${crt_dir}/${dll}" ]; then
-        cp "${crt_dir}/${dll}" "${dest_dir}/${dll}"
-    fi
+    [ -f "${crt_dir}/${dll}" ] || fail "Required redistributable DLL is missing: ${crt_dir}/${dll}"
 done
 
-if [ "${#missing[@]}" -gt 0 ]; then
-    fail "Required redistributable DLLs are missing from ${crt_dir}: ${missing[*]}"
-fi
-
-# Redistribution eligibility: keep the license text that ships with the CRT.
-license_found=0
-for license in "${redist_version_dir}Redist.txt" "${redist_version_dir}License.txt" \
-    "${redist_version_dir}../Redist.txt"; do
-    if [ -f "$license" ]; then
-        cp "$license" "${dest_dir}/MICROSOFT-REDISTRIBUTABLE-LICENSE.txt"
-        license_found=1
-        break
+mkdir -p "$dest_dir"
+staged=0
+for dll in "${required_dlls[@]}" "${optional_dlls[@]}"; do
+    source_dll="${crt_dir}/${dll}"
+    if [ ! -f "$source_dll" ]; then
+        rm -f -- "${dest_dir}/${dll}"
+        continue
     fi
+    verify_x64_dll "$source_dll" || fail "${source_dll} is not an AMD64 PE image."
+    cp "$source_dll" "${dest_dir}/${dll}"
+    staged=$((staged + 1))
+    info "${dll}: $(wc -c <"$source_dll" | tr -d ' ') bytes, AMD64"
 done
-if [ "$license_found" -eq 0 ]; then
-    echo "::warning::Redist.txt was not found next to the CRT files; the Microsoft Visual C++ redistributable license text is therefore not bundled."
-fi
-
-# --------------------------------------------------------- verify the files ---
-for dll in "$dest_dir"/*.dll; do
-    [ -e "$dll" ] || continue
-    machine="$(pe_machine "$dll" || true)"
-    if [ "$machine" != "34404" ]; then
-        fail "${dll##*/} is not an AMD64 PE image (machine=${machine:-unknown}); the x64 redistributable is required."
-    fi
-    if [ "$(wc -c <"$dll" | tr -d ' ')" -lt 50000 ]; then
-        fail "${dll##*/} looks truncated."
-    fi
-    info "${dll##*/}: $(wc -c <"$dll" | tr -d ' ') bytes, AMD64"
-done
-
-staged="$(ls -1 "$dest_dir"/*.dll 2>/dev/null | wc -l | tr -d ' ')"
-[ "$staged" -ge "${#required_dlls[@]}" ] \
-    || fail "Only ${staged} DLLs were staged; ${#required_dlls[@]} are required."
 
 echo "Staged ${staged} MSVC x64 redistributable DLLs in ${dest_dir##*/}/"

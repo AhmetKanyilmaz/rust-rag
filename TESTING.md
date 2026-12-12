@@ -283,55 +283,26 @@ downloads, benchmarks, commits, and pushes were not run.
 
 ## Phase 10.2 Windows installer runtime packaging
 
-The Windows executable links the dynamic MSVC runtime (`MSVCP140.dll`,
-`MSVCP140_1.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) because the MSVC
-toolchain, the `x86_64-pc-windows-msvc` Rust toolchain and ONNX Runtime's
-prebuilt static archive are all built with `/MD`. GitHub Actions run
-`48855416907` (`Build installers`, `platforms: windows`) produced a bundle but the
-installer runtime audit failed on exactly those four imports, because nothing
-shipped them.
+GitHub Actions run `48855416907` at `bb67ef4` produced an NSIS installer and
+failed its runtime audit. The log confirms the static `onnxruntime.lib`
+archive and four dynamic VC++ v14 imports in `rust-rag-desktop.exe`:
+`MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll`, and
+`VCRUNTIME140_1.dll`. Commit `1ccd238` added app-local DLL staging and the
+Windows resource overlay. The follow-up corrects the Visual Studio path lookup
+and verifies the actual installer payload.
 
-The packaging now works like this:
-
-```sh
-bash .github/scripts/stage-msvc-runtime.sh   # Windows only, no-op elsewhere
-```
-
-- Copies the official x64 redistributable DLLs out of the runner's Visual Studio
-  installation (found via `VCToolsRedistDir`, `vswhere`, or a glob over
-  `VC/Redist/MSVC`), preferring the newest `Microsoft.VC14*.CRT/x64` folder.
-- Fails unless the full CRT set is present, and verifies every copied file is an
-  AMD64 PE image (`0x8664`) of plausible size. `Redist.txt` is copied as
-  `MICROSOFT-REDISTRIBUTABLE-LICENSE.txt` when it exists.
-- Output goes to `apps/desktop/src-tauri/msvc-runtime/`, which is git-ignored;
-  Microsoft redistributables are never committed and nothing is downloaded.
-
-`apps/desktop/src-tauri/tauri.windows.conf.json` (a Tauri platform overlay merged
-only for Windows) then ships them:
-
-```json
-{ "bundle": { "resources": { "msvc-runtime/*.dll": "" } } }
-```
-
-`tauri-build` copies the resources next to the executable and the NSIS bundler
-installs them at the install root, so a single `-setup.exe` is still the only
-artifact and users never install DLLs themselves. WebView2 keeps using
-`embedBootstrapper` (silent) and ONNX Runtime stays statically linked.
-
-Verification performed locally (Linux container, no Windows build):
-
-| Check | Result |
+| Windows validation | Result |
 | --- | --- |
-| `bash -n` on `stage-msvc-runtime.sh` and `verify-installer-runtime.sh` | clean |
-| `stage-msvc-runtime.sh` on Linux | exits 0 as a documented no-op |
-| `verify_msvc_packaging` with stubbed PE/7z data | DLLs staged and at install root → pass; missing next to the exe, nested in a subdirectory, absent from the payload → 1, 2, 2 failures respectively |
-| `tauri.windows.conf.json` | valid JSON, platform overlay accepted by `tauri-build` config loading |
-| `actionlint` on all workflows | 0 errors |
-| `verify-installer-runtime.sh` on the Linux AppImage fixture | unchanged behaviour (pass / fail with injected `.onnx` + shared ONNX) |
-| `git diff --check` | clean |
+| Run `bash .github/scripts/stage-msvc-runtime.sh` against local Visual Studio | Copied nine official AMD64 DLLs. Discovery worked through `vswhere` with a path containing spaces and through a versioned `VCToolsRedistDir`. |
+| Audit uncompressed and solid-LZMA test NSIS installers with a small `/MD` x64 executable and the real redistributables | Both passed. 7-Zip extracted the payload and Visual Studio `dumpbin` supplied real PE imports through a local adapter for the workflow's `objdump` output. |
+| Audit test installers with a missing, nested or modified DLL, embedded model weights, or an unreadable archive | Each failed. |
+| `actionlint`, Bash syntax and `git diff --check` | Passed. |
 
-Still required: a green `Build installers` run with `platforms: windows` to
-confirm the DLLs reach the installer on a real Windows runner, and to read the
-real `objdump` import table and 7-Zip payload listing. The Windows branch of the
-audit could not be executed in this Linux environment, and no Windows installer is
-claimed as working until that run exists.
+Run **Build installers** with `platforms: windows` on the commit containing
+the fix. In a clean Windows 10/11 x64 VM, run the resulting single
+`-setup.exe` as a standard user without a separately installed VC++
+Redistributable. Confirm the four DLLs are beside `rust-rag-desktop.exe`,
+the app opens, and the first-run screen renders. Check WebView2 bootstrap on
+a clean image without WebView2, with internet available. The installer should
+open without any model weights installed. Record the Actions run and VM
+results here before publishing.

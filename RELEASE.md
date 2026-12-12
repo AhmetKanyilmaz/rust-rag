@@ -4,9 +4,9 @@ This document describes the continuous integration, packaging, and release
 infrastructure. It covers local builds, the GitHub Actions workflows, ONNX
 Runtime/FastEmbed requirements, and the limitations of the unsigned installers.
 
-The workflows in `.github/workflows` were added in Phase 10.1 and have been
-validated for syntax locally (`actionlint`, YAML parsing, `bash -n`). **They have
-not yet run on GitHub Actions**, so no CI or packaging result is claimed here.
+GitHub Actions CI has passed. The first Windows packaging run failed at the
+runtime audit. The corrected package still needs a Windows workflow run and a
+clean-machine installation check.
 
 ## Workflows
 
@@ -108,52 +108,30 @@ are resolved at package time:
 
 ### How the Windows MSVC runtime is shipped
 
-The Windows build links the **dynamic** MSVC runtime: `rust-rag-desktop.exe`
-imports `MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll` and
-`VCRUNTIME140_1.dll`. The MSVC toolchain, the Rust `*-pc-windows-msvc` toolchain
-and the ONNX Runtime prebuilt static archive (`onnxruntime.lib`) are all built
-with `/MD`, so a static CRT is not available for this dependency graph.
+The Windows x64 executable imports the Microsoft Visual C++ v14 runtime:
+`MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll`, and
+`VCRUNTIME140_1.dll`. CI run `48855416907` produced a setup executable, then
+failed the runtime audit on those imports. The Windows build used the static
+`onnxruntime.lib` archive, and the executable still requires the dynamic MSVC
+CRT. The import table identifies the runtime dependency of the final
+executable.
 
-The first Windows packaging attempt (run `48855416907`) failed exactly here: the
-audit found those imports and there was nothing in the installer to satisfy them.
-The fix does **not** disable the audit and does **not** use the unsupported
-`build.windows.staticVCRuntime` / `bundle.windows.bundleVCRuntime` keys.
-
-What is done instead:
-
-1. `.github/scripts/stage-msvc-runtime.sh` locates the Visual Studio installation
-   that is already on the GitHub-hosted Windows runner (`VCToolsRedistDir`, then
-   `vswhere`, then a glob), picks the newest `Microsoft.VC14*.CRT/x64` folder and
-   copies the official redistributable DLLs into
-   `apps/desktop/src-tauri/msvc-runtime/`.
-   It verifies every copied file is an **AMD64 PE** image, rejects truncated
-   files, requires the full CRT set, and copies `Redist.txt` (when present) as
-   `MICROSOFT-REDISTRIBUTABLE-LICENSE.txt`. The DLLs are Microsoft
-   redistributables, may be shipped with an application, and are never committed:
-   the staging directory is listed in `.gitignore`.
-2. `apps/desktop/src-tauri/tauri.windows.conf.json` is a Tauri platform config
-   overlay (merged only for Windows targets) that maps the staged files to the
-   bundle root:
-
-   ```json
-   { "bundle": { "resources": { "msvc-runtime/*.dll": "" } } }
-   ```
-
-   `tauri-build` copies those resources next to the executable at build time and
-   the NSIS bundler installs them into the same directory as the executable, so
-   the DLLs are found by the loader at startup. No manual step is required from
-   users and there is still exactly one `-setup.exe`. If staging did not run, the
-   resource glob matches nothing and the build fails instead of producing a
-   broken installer.
-3. `verify-installer-runtime.sh` (Windows branch) now enforces the result:
-   - it reads the real import table of the built executable,
-   - fails if `onnxruntime.dll` is imported (the static archive is expected),
-   - requires every imported `msvcp*/vcruntime*` DLL to exist next to the
-     executable and to be a 64-bit PE image,
-   - lists the NSIS payload with 7-Zip and requires every one of those DLLs to be
-     present **at the install root**, failing if a DLL is missing or nested in a
-     subdirectory,
-   - still requires an accepted WebView2 install mode.
+1. `.github/scripts/stage-msvc-runtime.sh` finds the official x64
+   redistributable under Visual Studio's
+   `VC/Redist/MSVC/<version>/x64/Microsoft.VC14*.CRT`, honoring a versioned
+   `VCToolsRedistDir` when set. It verifies the AMD64 PE headers and stages the
+   four required DLLs and available companion CRT DLLs in the ignored
+   `apps/desktop/src-tauri/msvc-runtime/` directory. See Microsoft's
+   [app-local deployment documentation](https://learn.microsoft.com/en-us/cpp/windows/choosing-a-deployment-method).
+2. The Windows-specific Tauri overlay maps `"msvc-runtime/*.dll"` to `""` in
+   `bundle.resources`. NSIS installs them in the same directory as
+   `rust-rag-desktop.exe`. The workflow collects exactly one `-setup.exe`.
+3. The Windows audit extracts the NSIS payload with 7-Zip and reads the
+   packaged executable's and CRT DLLs' import tables. Each staged DLL must
+   match the copy in the install root byte for byte. The audit fails when
+   extraction or inspection fails, when a required runtime DLL is missing or
+   misplaced, when a shared ONNX Runtime is imported, or when model weights
+   appear inside the payload.
 
 WebView2 handling is unchanged (`embedBootstrapper`, silent) and ONNX Runtime is
 still linked from the prebuilt static archive, so no runtime DLL for inference is
@@ -189,9 +167,9 @@ Two scripts run in CI and in the packaging jobs, and can be run locally:
   the binary's dynamic dependencies contain no shared ONNX Runtime, macOS links
   only system paths or `@executable_path`/`@rpath`, and the Linux AppImage is
   extracted to list its host library requirements. On Windows it also requires the
-  WebView2 install mode, checks that every imported MSVC runtime DLL is staged
-  next to the executable as an AMD64 PE image, and confirms each of those DLLs is
-  present at the install root of the NSIS payload. It prints the WebKitGTK
+  WebView2 install mode, extracts the NSIS payload, and checks the packaged AMD64
+  executable, its CRT dependency chain, and byte-for-byte matches with the
+  official staged DLLs. It prints the WebKitGTK
   requirement when present and warns instead of failing when a platform cannot be
   inspected (for example when an AppImage cannot be extracted).
 - `.github/scripts/stage-msvc-runtime.sh` (Windows only) stages the official
@@ -432,12 +410,11 @@ That is a genuine packaging defect, not a false positive: the app links the
 dynamic MSVC runtime and nothing shipped those DLLs. The fix is described in
 "How the Windows MSVC runtime is shipped" above (staged official x64
 redistributable DLLs shipped through `tauri.windows.conf.json` bundle resources,
-with the audit tightened to check both the staged files and the NSIS payload).
-The audit was not relaxed: it still fails, now on a missing or misplaced DLL.
+with the audit checking the extracted NSIS files against the staged copies).
 
-A re-run of the Windows packaging job is required to confirm the fix end to end;
-no successful Windows installer is claimed here yet. Dispatch it from the Actions
-tab, or with a token that has `actions: write`:
+Once the verified changes are on `main`, dispatch a fresh Windows packaging
+run from the Actions tab or with a token that has `actions: write`. Then follow
+the clean-machine check in `TESTING.md`.
 
 ```sh
 gh workflow run build.yml --ref main -f platforms=windows

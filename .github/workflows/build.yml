@@ -181,24 +181,13 @@ jobs:
           set -euo pipefail
           out="installer-artifacts"
           mkdir -p "$out"
-          copied=0
-          while IFS= read -r -d '' file; do
-            cp "$file" "$out/"
-            copied=$((copied + 1))
-          done < <(find . -type d -name node_modules -prune -o -type f \
-            \( -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.dmg' \) -print0)
-          if [ "$copied" -eq 0 ]; then
-            echo "::error::No installer bundle was produced for ${{ matrix.name }}."
+          shopt -s nullglob
+          files=("${CARGO_TARGET_DIR:-target}/release/bundle/${{ matrix.bundles }}/"${{ matrix.expected }})
+          if [ "${#files[@]}" -ne 1 ] || [ ! -f "${files[0]}" ]; then
+            echo "::error::Expected exactly one ${{ matrix.expected }} artifact."
             exit 1
           fi
-          expected="$(find "$out" -maxdepth 1 -name '${{ matrix.expected }}' | wc -l)"
-          if [ "$expected" -eq 0 ]; then
-            echo "::error::Expected a ${{ matrix.expected }} artifact but found none."
-            ls -l "$out"
-            exit 1
-          fi
-          echo "Collected $copied installer file(s):"
-          ls -l "$out"
+          cp -v "${files[0]}" "$out/"
 
       - name: Verify FastEmbed and ONNX Runtime requirements
         shell: bash

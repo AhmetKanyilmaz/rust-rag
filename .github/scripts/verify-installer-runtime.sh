@@ -7,14 +7,14 @@
 #   3. ONNX Runtime is linked statically (no libonnxruntime / onnxruntime.dll
 #      runtime dependency); otherwise the shared library must be shipped in the
 #      bundle and this script reports it explicitly.
-#   4. Windows: every MSVC runtime DLL the executable imports is staged next to
-#      it as an AMD64 PE image and is present at the install root of the NSIS
-#      payload, and the WebView2 install mode is set.
+#   4. Windows: the extracted application and its MSVC runtime DLLs are AMD64,
+#      the imported CRT DLLs match the staged Microsoft redistributables,
+#      and the WebView2 install mode is set.
 #   5. Required system libraries are reported so a missing host dependency is
 #      visible in the build log instead of only at launch time.
 #
-# The script is read-only apart from a temporary extraction directory, needs no
-# Python/Node/Git, never downloads anything, and only uses tools available on
+# The script is read-only apart from a temporary extraction directory,
+# never downloads anything, and uses tools available on
 # GitHub-hosted runners (objdump, otool, hdiutil, jq).
 set -euo pipefail
 
@@ -39,10 +39,14 @@ warn() {
 }
 
 config_value() {
+    local python_cmd
     if command -v jq >/dev/null 2>&1; then
         jq -r "$1 | if . == null then \"\" else . end" "$config"
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 - "$config" "$1" <<'PY'
+        return
+    fi
+    for python_cmd in python3 python; do
+        "$python_cmd" --version >/dev/null 2>&1 || continue
+        "$python_cmd" - "$config" "$1" <<'PY'
 import json, sys
 config, path = sys.argv[1], sys.argv[2]
 value = json.load(open(config))
@@ -55,9 +59,8 @@ elif isinstance(value, bool):
 else:
     print(value)
 PY
-    else
-        echo ""
-    fi
+        return
+    done
 }
 
 # ---------------------------------------------------------------- platform ---
@@ -77,7 +80,6 @@ case "$platform" in
     windows)
         bundle_glob="${target_dir}/release/bundle/nsis/*-setup.exe"
         expected="Windows NSIS setup.exe"
-        binary_glob="${target_dir}/release/rust-rag*.exe"
         ;;
     linux)
         bundle_glob="${target_dir}/release/bundle/appimage/*.AppImage"
@@ -91,9 +93,20 @@ case "$platform" in
         ;;
 esac
 
-bundle_file="$(find $bundle_glob -maxdepth 0 -type f 2>/dev/null | head -n 1 || true)"
+if [ "$platform" = windows ]; then
+    shopt -s nullglob
+    installers=("${target_dir}/release/bundle/nsis/"*-setup.exe)
+    shopt -u nullglob
+    if [ "${#installers[@]}" -eq 1 ] && [ -f "${installers[0]}" ]; then
+        bundle_file="${installers[0]}"
+    else
+        bundle_file=""
+    fi
+else
+    bundle_file="$(find $bundle_glob -maxdepth 0 -type f 2>/dev/null | head -n 1 || true)"
+fi
 if [ -z "$bundle_file" ]; then
-    fail "No ${expected} found (looked for ${bundle_glob})."
+    fail "Expected a ${expected} (looked for ${bundle_glob})."
 else
     size="$(wc -c <"$bundle_file" | tr -d ' ')"
     info "${expected}: ${bundle_file} (${size} bytes)"
@@ -118,7 +131,6 @@ dynamic_deps() {
     case "$platform" in
         linux) objdump -p "$1" 2>/dev/null | awk '/NEEDED/ {print $2}' | sort -u ;;
         macos) otool -L "$1" 2>/dev/null | tail -n +2 | awk '{print $1}' | sort -u ;;
-        windows) objdump -p "$1" 2>/dev/null | awk '/DLL Name/ {print $3}' | sort -u ;;
     esac
 }
 
@@ -147,88 +159,88 @@ report_deps() {
                 fail "${label} depends on libonnxruntime.dylib; it must live inside the .app bundle."
             fi
             ;;
-        windows)
-            if echo "$deps" | grep -qi '^onnxruntime\.dll$'; then
-                fail "${label} depends on onnxruntime.dll; the prebuilt static archive is expected instead."
-            fi
-            imported_crt="$(echo "$deps" | grep -Ei '^(vcruntime|msvcp|concrt|mfc)[0-9_]*\.dll$' | sort -u || true)"
-            if [ -n "$imported_crt" ]; then
-                info "${label} imports the MSVC runtime: $(echo "$imported_crt" | tr '\n' ' ')"
-            else
-                info "no MSVC runtime import in ${label}"
-            fi
-            ;;
     esac
 }
 
-# PE machine type of a Windows binary; AMD64 is 0x8664 = 34404.
-pe_machine() {
-    local file="$1" pe_offset machine
-    pe_offset="$(od -An -t u4 -j 60 -N 4 "$file" 2>/dev/null | tr -d ' ')"
-    [ -n "$pe_offset" ] || return 1
-    machine="$(od -An -t u2 -j $((pe_offset + 4)) -N 2 "$file" 2>/dev/null | tr -d ' ')"
-    echo "$machine"
-}
-
-# Lists the file names stored in an NSIS installer. GitHub-hosted Windows runners
-# ship 7-Zip, which understands the NSIS archive format.
-nsis_listing() {
-    local installer="$1" seven_zip=""
-    for candidate in 7z 7za "/c/Program Files/7-Zip/7z.exe" \
+extract_nsis() {
+    local installer="$1" output="$2" candidate
+    for candidate in 7z "/c/Program Files/7-Zip/7z.exe" \
         "/c/Program Files (x86)/7-Zip/7z.exe"; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            seven_zip="$candidate"
-            break
-        fi
-        if [ -x "$candidate" ]; then
-            seven_zip="$candidate"
-            break
+        if command -v "$candidate" >/dev/null 2>&1 || [ -x "$candidate" ]; then
+            "$candidate" x -y "-o$(cygpath -aw "$output")" "$(cygpath -aw "$installer")" >/dev/null
+            return $?
         fi
     done
-    [ -n "$seven_zip" ] || return 1
-    "$seven_zip" l -ba -slt "$installer" 2>/dev/null | awk -F' = ' '/^Path = /{print $2}'
+    echo "7-Zip (7z.exe) was not found." >&2
+    return 1
 }
 
-# Verifies that every imported MSVC runtime DLL is staged next to the executable
-# (Tauri bundle resource) and present in the NSIS installer payload.
-verify_msvc_packaging() {
-    local exe="$1" installer="$2" exe_dir dll name machine staged_ok=1 listing
-    exe_dir="$(dirname "$exe")"
+verify_windows_payload() {
+    local installer="$1" install_root="$2"
+    local staged_dir="apps/desktop/src-tauri/msvc-runtime"
+    local exe bin pe imports dependency dll staged weights
+    local -a binaries=()
 
-    echo "  MSVC runtime DLLs required by the executable:"
-    echo "$imported_crt" | sed 's/^/    /'
-
-    for dll in $imported_crt; do
-        if [ ! -f "${exe_dir}/${dll}" ]; then
-            fail "${dll} is imported by ${exe##*/} but not staged next to it. Run .github/scripts/stage-msvc-runtime.sh before building so bundle.resources ships it."
-            staged_ok=0
-            continue
-        fi
-        machine="$(pe_machine "${exe_dir}/${dll}" || true)"
-        if [ "$machine" != "34404" ]; then
-            fail "${dll} next to the executable is not a 64-bit PE image (machine=${machine:-unknown})."
-            staged_ok=0
-            continue
-        fi
-        info "${dll} staged next to the executable (AMD64)"
-    done
-    [ "$staged_ok" -eq 1 ] || return 0
-
-    listing="$(nsis_listing "$installer" || true)"
-    if [ -z "$listing" ]; then
-        warn "Could not list the contents of ${installer##*/} (7-Zip unavailable); installer payload check skipped."
-        return 0
+    if ! extract_nsis "$installer" "$install_root"; then
+        fail "Could not extract the NSIS payload: ${installer##*/}."
+        return
     fi
 
-    for dll in $imported_crt; do
-        # A root-level entry means the file is installed next to the executable.
-        if echo "$listing" | grep -Fxi -- "$dll" >/dev/null; then
-            info "${dll} is inside the NSIS installer payload (install root)"
-        elif echo "$listing" | grep -Fi -- "$dll" >/dev/null; then
-            fail "${dll} is in the installer but not in the install root; it would not be found next to the executable."
-        else
-            fail "${dll} is missing from the NSIS installer payload; users would have to install it manually."
+    weights="$(find "$install_root" -type f \
+        \( -iname '*.onnx' -o -iname '*.safetensors' -o -iname '*.gguf' \
+        -o -iname '*.pt' -o -iname '*.pth' -o -iname '*.ckpt' \) -print)"
+    if [ -n "$weights" ]; then
+        fail "Model weights are inside the NSIS installer:"$'\n'"$weights"
+    fi
+
+    # 7-Zip may represent the NSIS install root as a literal $INSTDIR folder.
+    if [ -d "$install_root/"'$INSTDIR' ]; then
+        install_root="$install_root/"'$INSTDIR'
+    fi
+    exe="$install_root/rust-rag-desktop.exe"
+    if [ ! -f "$exe" ]; then
+        fail "rust-rag-desktop.exe is missing from the NSIS install root."
+        return
+    fi
+
+    binaries=("$exe")
+    for staged in "$staged_dir"/*.dll; do
+        if [ ! -f "$staged" ]; then
+            fail "No staged Microsoft redistributable DLLs were found in $staged_dir."
+            break
         fi
+        dll="$install_root/${staged##*/}"
+        if [ ! -f "$dll" ] || ! cmp -s "$staged" "$dll"; then
+            fail "${staged##*/} is missing from the NSIS install root or differs from the staged redistributable."
+            continue
+        fi
+        binaries+=("$dll")
+    done
+
+    for bin in "${binaries[@]}"; do
+        if ! pe="$(objdump -p "$bin")" || ! grep -Fq 'file format pei-x86-64' <<<"$pe"; then
+            fail "Could not read ${bin##*/} as an AMD64 PE image."
+            continue
+        fi
+        imports="$(awk '/DLL Name:/ {print tolower($3)}' <<<"$pe" | sort -u)"
+        if [ "$bin" = "$exe" ]; then
+            if [ -z "$imports" ]; then
+                fail "Could not read the import table of ${exe##*/}."
+            fi
+            info "Imports of packaged ${exe##*/}: $(tr '\n' ' ' <<<"$imports")"
+        fi
+        while IFS= read -r dependency; do
+            case "$dependency" in
+                onnxruntime.dll)
+                    fail "${bin##*/} imports onnxruntime.dll; the prebuilt static archive is expected."
+                    ;;
+                msvcp*.dll | vcruntime*.dll | concrt*.dll | vccorlib*.dll | mfc*.dll | atl[0-9]*.dll | vcomp*.dll)
+                    if [ ! -f "$staged_dir/$dependency" ] || [ ! -f "$install_root/$dependency" ]; then
+                        fail "${bin##*/} imports $dependency, which must be staged and packaged beside the executable."
+                    fi
+                    ;;
+            esac
+        done <<<"$imports"
     done
 }
 
@@ -298,36 +310,10 @@ case "$platform" in
             *)
                 fail "bundle.windows.webviewInstallMode is '${webview_mode}'; users without WebView2 could not launch the app." ;;
         esac
-        # The Windows bundle resources come from the platform overlay file merged
-        # into tauri.conf.json for Windows targets.
-        resources_source=""
-        for conf in "$config" "apps/desktop/src-tauri/tauri.windows.conf.json"; do
-            [ -f "$conf" ] || continue
-            if grep -q 'msvc-runtime' "$conf"; then
-                resources_source="$conf"
-                break
-            fi
-        done
-        if [ -n "$resources_source" ]; then
-            info "bundle resources ship the staged MSVC runtime DLLs (${resources_source##*/})"
-        else
-            fail "Neither tauri.conf.json nor tauri.windows.conf.json maps msvc-runtime/*.dll as a bundle resource; the MSVC redistributable would not be installed."
-        fi
-        app_exe="$(find $binary_glob -maxdepth 0 -type f 2>/dev/null | head -n 1 || true)"
-        if [ -n "$app_exe" ]; then
-            imported_crt=""
-            report_deps "application binary (${app_exe##*/})" "$app_exe"
-            if [ -n "$imported_crt" ]; then
-                if [ -n "$bundle_file" ]; then
-                    verify_msvc_packaging "$app_exe" "$bundle_file"
-                else
-                    fail "The executable imports MSVC runtime DLLs but no NSIS installer was found to verify."
-                fi
-            else
-                info "the executable needs no MSVC redistributable DLLs"
-            fi
-        else
-            warn "Could not locate the built application .exe; dynamic dependency audit was skipped."
+        if [ -n "$bundle_file" ]; then
+            payload_dir="$(mktemp -d)"
+            trap 'rm -rf -- "$payload_dir"' EXIT
+            verify_windows_payload "$bundle_file" "$payload_dir"
         fi
         ;;
 esac
